@@ -9,6 +9,13 @@ These are defaults from claude-workspace. Where the project's own instructions s
 - A durable fact about a module goes in `.memory/context.md`; a decision and its reason in `.memory/decisions.md`. Every section needs `<!-- paths: glob, glob -->` or it is never loaded. Do not read these files in full: the relevant sections arrive when you read a matching file, or in place of your first edit to it.
 - When the context-pressure note asks for a handoff, write it to session.md, not to the chat.
 {{/if}}
+{{#if homeMemory}}
+## Memory (per topic)
+- There is no session.md. Each topic is a folder `{{topics}}/<topic>/`; its `{{resume}}` starts with a `## Resume here (as of YYYY-MM-DD)` block: Goal, Open question (word for word, with the options shown), Files (full paths, `;` between them), Verified, Not verified, Next, then a last line `/topic <topic>`. Replace the block at each handoff; the workspace checks it at the end of a request that changed it.
+- The user picks a topic up with `/topic <topic>`; the workspace loads its block, its decision titles and the changes recorded since.
+- A durable fact goes in `{{topics}}/<topic>/context.md`, a decision and its reason in `{{topics}}/<topic>/decisions.md`. A section there covers the topic's own folder; add `<!-- paths: glob, glob -->` (paths from the root) to make it load for other files too. Do not read these files in full: the relevant sections arrive when you read a matching file, or in place of your first edit to it.
+- When the context-pressure note asks for a handoff, write it into the topic's resume block, not to the chat.
+{{/if}}
 {{#if contracts}}
 ## Workflow contracts
 - Some requests carry a hidden workspace contract naming a skill to invoke first. Follow it unless it plainly does not fit; if you skip it, say why in Workspace Usage.

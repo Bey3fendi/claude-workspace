@@ -30,6 +30,9 @@ Options
   --allow-dirty          Proceed although touched files have uncommitted changes (backups are still taken)
   --claude-md=local      Put the CLAUDE.md import in CLAUDE.local.md (not committed) instead of CLAUDE.md
   --no-claude-md         Do not touch CLAUDE.md (the workspace file is still written; import it yourself)
+  --layout home          Memory per topic for a folder that holds several lines of work: no session.md; topics/<t>/ with
+                         STATUS.md (a "Resume here" block), decisions.md, context.md; /topic <t> picks one up. Kept in
+                         .claude/workspace.json (--layout project: back to .memory/)
   --no-response-style    Leave the ADHD-friendly response style out of the workspace file (--response-style: back in)
   --no-safety-denies     Leave out the safety deny rules (force-push, reset --hard, .env and key files; --safety-denies: back in)
   --claude-attribution   Let Claude add itself to commits and PRs (default: no co-author trailer, no "Generated with"
@@ -77,6 +80,7 @@ export function parseArgs(argv) {
       case '--trust-remote': o.trustRemote = true; break
       case '--no-trust-remote': o.trustRemote = false; break
       case '--claude-md': o.claudeMd = mdTarget(val()); break
+      case '--layout': { const v = val(); if (!['project', 'home'].includes(v)) throw new UserError(`--layout must be project or home (got ${v})`); o.layout = v; break }
       case '--remove-claude-mem': o.removeClaudeMem = true; break
       case '--no-fix': o.noFix = true; break
       case '--session': o.session = val(); break

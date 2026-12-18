@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { readdirSync, existsSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { hashFile } from '../../cli/lib/util.mjs'
 import { sandbox, cli, tree, git, write, read, calls, ROOT } from '../helpers.mjs'
 
@@ -562,4 +563,101 @@ test('--no-safety-denies leaves the safety rules out; repair keeps the choice; -
   assert.deepEqual(deny(), SKILL_RULES, 'repair keeps the choice')
   assert.equal(cli(sb, ['repair', '--safety-denies']).code, 0)
   assert.equal(deny().length, POLICY_RULES)
+})
+
+// ---- home layout (0.20.0): a folder that already declares the marketplace and enables two of its plugins by hand,
+// with its own deny rules, attribution and a SessionStart hook (the shape of ~/DefensX/.claude/settings.json).
+function homeFixture() {
+  const sb = sandbox()
+  const P = sb.project
+  const OLD = join(sb.base, 'release-old')
+  write(join(OLD, '.claude-plugin', 'marketplace.json'), read(join(ROOT, '.claude-plugin', 'marketplace.json')))
+  const fake = (...args) => spawnSync(process.execPath, [join(sb.base, 'bin', 'fake-claude.mjs'), 'plugin', ...args], { cwd: P, env: sb.env, encoding: 'utf8' })
+  assert.equal(fake('marketplace', 'add', OLD, '--scope', 'project').status, 0)
+  for (const id of ['superpowers@cw-workspace', 'ponytail@cw-workspace']) assert.equal(fake('install', id, '--scope', 'project').status, 0)
+  const original = {
+    attribution: { commit: '', pr: '' },
+    permissions: { deny: ['Skill(skill:superpowers:subagent-driven-development)', 'Bash(git push --force)', 'Read(**/.env)', 'Read(~/.ssh/**)', 'Read(~/.aws/credentials)'] },
+    enabledPlugins: { 'superpowers@cw-workspace': true, 'ponytail@cw-workspace': true },
+    extraKnownMarketplaces: { 'cw-workspace': { source: { source: 'directory', path: OLD } } },
+    hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'bash /home/u/DefensX/scripts/pending.sh', timeout: 10 }] }] },
+  }
+  write(join(P, '.claude', 'settings.json'), JSON.stringify(original, null, 2) + '\n')
+  write(join(P, 'CLAUDE.md'), '# Home\n@NOW.md\n')
+  write(join(P, 'NOW.md'), '# NOW\n')
+  write(join(P, 'topics', 'alpha', 'STATUS.md'), '# alpha\n\n## Resume here (as of 2026-12-18)\n- Goal: g\n- Open question: none\n- Files: none\n- Verified: none\n- Not verified: none\n- Next: n\n/topic alpha\n')
+  write(join(P, 'topics', 'beta', 'STATUS.md'), '# beta\n')
+  git(P, 'init', '-q'); git(P, 'add', '-A')
+  assert.equal(git(P, 'commit', '-qm', 'home').status, 0)
+  return { sb, P, OLD, original }
+}
+const settingsOf = (P) => JSON.parse(read(join(P, '.claude', 'settings.json')))
+const projRows = (sb, P) => Object.entries(regOf(sb)).filter(([, rs]) => rs.some((r) => r.projectPath === P)).map(([id]) => id).sort()
+
+test('home layout: install merges into the existing settings, re-points the declared marketplace, writes no .memory/', () => {
+  const { sb, P, original } = homeFixture()
+  const r = cli(sb, ['install', '--yes', '--layout', 'home', '--no-response-style', '--marketplace', ROOT])
+  assert.equal(r.code, 0, r.stdout + r.stderr)
+  const s = settingsOf(P)
+  // every original deny rule, in the same order, before the ones the workspace adds
+  assert.deepEqual(s.permissions.deny.slice(0, original.permissions.deny.length), original.permissions.deny)
+  assert.deepEqual(s.hooks, original.hooks)
+  assert.deepEqual(s.attribution, original.attribution)
+  assert.equal(s.enabledPlugins['superpowers@cw-workspace'], true)
+  assert.equal(s.enabledPlugins['ponytail@cw-workspace'], true)
+  assert.equal(s.enabledPlugins['workspace-core@cw-workspace'], true)
+  assert.equal(s.extraKnownMarketplaces['cw-workspace'].source.path, ROOT, 'the declared marketplace is re-pointed')
+  assert.ok(r.json.changes.some((c) => /re-pointed: .*release-old -> /.test(c)), r.stdout)
+  const marker = JSON.parse(read(join(P, '.claude', 'workspace.json')))
+  assert.equal(marker.memory.layout, 'home'); assert.equal(marker.memory.session, null)
+  assert.ok(!existsSync(join(P, '.memory')), 'the home layout has no .memory/ files')
+  const allow = JSON.parse(read(join(P, '.claude', 'settings.local.json'))).permissions.allow
+  for (const rule of ['Edit(topics/**/STATUS.md)', 'Edit(topics/**/decisions.md)', 'Edit(topics/**/context.md)']) assert.ok(allow.includes(rule), rule)
+  assert.ok(!allow.includes('Edit(.memory/**)'))
+  const owned = read(join(P, '.claude', 'workspace', 'CLAUDE.workspace.md'))
+  assert.match(owned, /## Memory \(per topic\)/); assert.match(owned, /`topics\/<topic>\/`/); assert.doesNotMatch(owned, /\.memory\/session\.md/)
+  assert.doesNotMatch(owned, /Response style/)
+  const d = cli(sb, ['doctor'])
+  assert.equal(d.code, 0, d.stdout)
+  assert.ok(d.stdout.includes('memory layout home: 2 topic(s) in topics/'), d.stdout)
+  assert.ok(d.stdout.includes('topics/beta/STATUS.md'), 'beta has no resume block: ' + d.stdout)
+  // repair keeps the layout
+  const again = cli(sb, ['repair', '--yes'])
+  assert.equal(again.code, 0, again.stdout)
+  assert.equal(JSON.parse(read(join(P, '.claude', 'workspace.json'))).memory.layout, 'home')
+  assert.ok(!existsSync(join(P, '.memory')))
+})
+
+test('home layout: uninstall keeps the plugins and marketplace the folder had before, and restores its settings', () => {
+  const { sb, P, original } = homeFixture()
+  assert.equal(cli(sb, ['install', '--yes', '--layout', 'home', '--marketplace', ROOT]).code, 0)
+  const u = cli(sb, ['uninstall'])
+  assert.equal(u.code, 0, u.stdout)
+  assert.deepEqual(settingsOf(P), original)
+  assert.deepEqual(projRows(sb, P), ['ponytail@cw-workspace', 'superpowers@cw-workspace'], 'the two plugins it had stay installed')
+  assert.ok(!u.json.changes.some((c) => /removed marketplace/.test(c)), u.stdout)
+})
+
+test('home layout: settings edited after install, uninstall removes only workspace keys and gives back the old ones', () => {
+  const { sb, P, original } = homeFixture()
+  assert.equal(cli(sb, ['install', '--yes', '--layout', 'home', '--marketplace', ROOT]).code, 0)
+  const s = settingsOf(P); s.model = 'opus'
+  write(join(P, '.claude', 'settings.json'), JSON.stringify(s, null, 2) + '\n')
+  assert.equal(cli(sb, ['uninstall']).code, 0)
+  const after = settingsOf(P)
+  assert.equal(after.model, 'opus', 'the user\'s later key stays')
+  delete after.model
+  assert.deepEqual(after, original)
+  assert.deepEqual(projRows(sb, P), ['ponytail@cw-workspace', 'superpowers@cw-workspace'])
+})
+
+test('--layout project on a home install goes back to .memory/ and its allow rule', () => {
+  const { sb, P } = homeFixture()
+  assert.equal(cli(sb, ['install', '--yes', '--layout', 'home', '--marketplace', ROOT]).code, 0)
+  const r = cli(sb, ['repair', '--yes', '--layout', 'project', '--allow-dirty'])
+  assert.equal(r.code, 0, r.stdout)
+  assert.ok(existsSync(join(P, '.memory', 'session.md')))
+  const allow = JSON.parse(read(join(P, '.claude', 'settings.local.json'))).permissions.allow
+  assert.ok(allow.includes('Edit(.memory/**)')); assert.ok(!allow.includes('Edit(topics/**/STATUS.md)'))
+  assert.equal(typeof JSON.parse(read(join(P, '.claude', 'workspace.json'))).memory, 'string')
 })

@@ -8,7 +8,11 @@ import { isDeepStrictEqual } from 'node:util'
 import { hasBlock, upsertBlock } from '../lib/gitignore.mjs'
 import { OWNED, TARGETS, importState, karpathyPin, lengthLimit, readVendored, workspaceMd } from '../lib/claude-md.mjs'
 import { CLAUDE_MEM_ID, claudeMemInstalls } from '../lib/claude-mem.mjs'
-import { FILES as MEMORY_FILES, MEMORY_ALLOWS } from '../../plugins/workspace-core/lib/md-memory.mjs'
+import { FILES as MEMORY_FILES } from '../../plugins/workspace-core/lib/md-memory.mjs'
+import { allowRules, layoutOf, templateVars } from '../../plugins/workspace-core/lib/layout.mjs'
+import { resumeBlock } from '../../plugins/workspace-core/lib/resume.mjs'
+import { hasExternalPressureHook } from '../../plugins/workspace-core/lib/pressure.mjs'
+import { readdirSync, statSync } from 'node:fs'
 import { EXPLAIN_ALLOWS } from '../../plugins/workspace-core/lib/explain.mjs'
 import { cmpVersion, readJsonFile, readMaybe } from '../lib/util.mjs'
 import { isTrusted, originRemote, readUserSettings } from '../lib/automode.mjs'
@@ -103,17 +107,36 @@ export async function doctor(ctx, rep) {
   add('gitignore', !hasBlock(giText) ? 'warn' : upsertBlock(giText) === giText ? 'ok' : 'warn', !hasBlock(giText) ? 'managed block missing (run repair)'
     : upsertBlock(giText) === giText ? 'managed block: .claude/workspace/* (CLAUDE.workspace.md committed), .claude/settings.local.json, .explain/' : 'managed block is from an older version (run repair)')
 
-  // memory: md-memory (built into workspace-core); its files live in the project
-  const memMissing = Object.values(MEMORY_FILES).filter((rel) => readMaybe(ctx.p(rel)) == null)
-  const sessionLines = (readMaybe(ctx.p(MEMORY_FILES.session))?.toString('utf8') ?? '').split('\n').length - 1
-  add('memory', memMissing.length ? 'fail' : 'ok', memMissing.length
-    ? `missing ${memMissing.join(', ')} (run repair)`
-    : `md-memory: .memory/ (session.md ${sessionLines} line(s))${ctx.env.CW_MEMORY === '0' ? '; CW_MEMORY=0 turns it off in this shell' : ''}`)
+  // memory: md-memory (built into workspace-core); its files live in the project. The layout (0.20.0) says which.
+  const layout = layoutOf(safeJson(ctx.p('.claude/workspace.json')))
+  const off = ctx.env.CW_MEMORY === '0' ? '; CW_MEMORY=0 turns it off in this shell' : ''
+  if (layout.layout === 'project') {
+    const memMissing = Object.values(MEMORY_FILES).filter((rel) => readMaybe(ctx.p(rel)) == null)
+    const sessionLines = (readMaybe(ctx.p(MEMORY_FILES.session))?.toString('utf8') ?? '').split('\n').length - 1
+    add('memory', memMissing.length ? 'fail' : 'ok', memMissing.length
+      ? `missing ${memMissing.join(', ')} (run repair)`
+      : `md-memory: .memory/ (session.md ${sessionLines} line(s))${off}`)
+  } else {
+    let topics = []
+    try { topics = readdirSync(ctx.p(layout.topics)).filter((n) => !n.startsWith('.') && statSync(ctx.p(`${layout.topics}/${n}`)).isDirectory()).sort() } catch { topics = null }
+    if (!topics) add('memory', 'warn', `memory layout ${layout.layout}: the topics folder ${layout.topics}/ does not exist yet`)
+    else {
+      const noBlock = topics.filter((t) => readMaybe(ctx.p(`${layout.topics}/${t}/${layout.resume}`)) != null && !resumeBlock(readMaybe(ctx.p(`${layout.topics}/${t}/${layout.resume}`)).toString('utf8')))
+      add('memory', 'ok', `memory layout ${layout.layout}: ${topics.length} topic(s) in ${layout.topics}/, no session.md${off}`)
+      if (noBlock.length) add('resume-blocks', 'warn', `no "## Resume here" block in ${noBlock.map((t) => `${layout.topics}/${t}/${layout.resume}`).join(', ')}: /topic loads only the first lines of those`)
+    }
+    if (!layout.session && readMaybe(ctx.p(MEMORY_FILES.session)) != null) add('session-md', 'warn', `${MEMORY_FILES.session} exists but this layout has no session log, so it is never loaded (keep it as history or delete it)`)
+  }
   const local = safeJson(ctx.p('.claude/settings.local.json'))
-  const allowMiss = MEMORY_ALLOWS.filter((r) => !(local?.permissions?.allow ?? []).includes(r))
+  const memAllows = allowRules(layout)
+  const allowMiss = memAllows.filter((r) => !(local?.permissions?.allow ?? []).includes(r))
   add('memory-allow-rules', allowMiss.length ? 'warn' : 'ok', allowMiss.length
     ? `${allowMiss.join(', ')} missing: Claude will ask before each memory write (run repair)`
-    : `${MEMORY_ALLOWS.length} present`)
+    : `${memAllows.length} present`)
+  // A user-level context-pressure hook silences the built-in note (it takes precedence).
+  let userSettings = null
+  try { userSettings = readUserSettings(ctx) } catch {}
+  if (hasExternalPressureHook(userSettings?.hooks)) add('context-pressure', 'info', `a user-level context-pressure hook in ${ctx.configDir}/settings.json takes precedence, so the built-in note (once per conversation, compact or clear) stays silent`)
   const explainMiss = EXPLAIN_ALLOWS.filter((r) => !(local?.permissions?.allow ?? []).includes(r))
   add('explain', explainMiss.length ? 'warn' : 'ok', explainMiss.length
     ? `${explainMiss.join(', ')} missing: Claude will ask before writing each /explain file (run repair)`
@@ -130,7 +153,7 @@ export async function doctor(ctx, rep) {
     const ownedNow = readMaybe(ctx.p(OWNED))?.toString('utf8') ?? null
     const marker = safeJson(ctx.p('.claude/workspace.json'))
     let want = null
-    try { want = workspaceMd(ctx, { responseStyle: marker?.claudeMd?.responseStyle !== false, noAttribution: marker?.noAttribution !== false }) } catch {}
+    try { want = workspaceMd(ctx, { responseStyle: marker?.claudeMd?.responseStyle !== false, noAttribution: marker?.noAttribution !== false, ...templateVars(layoutOf(marker)) }) } catch {}
     add('claude-md-file', ownedNow == null ? 'fail' : ownedNow === want ? 'ok' : 'warn', ownedNow == null ? `${OWNED} missing (run repair)`
       : ownedNow === want ? `${OWNED} matches the template` : `drift: ${OWNED.split('/').pop()} differs from template (run repair)`)
     if (ownedNow != null) {

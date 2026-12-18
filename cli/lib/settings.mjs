@@ -46,3 +46,13 @@ export function missingDenies(settings, rules) {
   const deny = Array.isArray(settings.permissions?.deny) ? settings.permissions.deny : []
   return rules.filter((r) => !deny.includes(r))
 }
+
+/** A declared marketplace source ({ source: 'github', repo, ref } …) as the CLI writes it (owner/repo#ref, url#ref, a path), or null. */
+export function declaredSource(src) {
+  if (!src || typeof src !== 'object') return null
+  const ref = src.ref ? `#${src.ref}` : ''
+  if (src.source === 'github' && src.repo) return `${src.repo}${ref}`
+  if ((src.source === 'git' || src.source === 'url') && src.url) return `${src.url}${ref}`
+  if ((src.source === 'directory' || src.source === 'file') && src.path) return src.path
+  return null
+}

@@ -20,7 +20,10 @@ export async function uninstall(ctx, rep) {
   // Decide per file BEFORE Claude Code's own uninstall edits settings.json.
   const untouched = Object.fromEntries(Object.entries(m.files).map(([rel, f]) => [rel, hashFile(ctx.p(rel)) === f.postHash]))
 
+  // Plugins and a marketplace the project had before the first install (0.20.0 records them) stay as they were.
+  const pre = m.preexisting ?? { marketplace: null, enabledPlugins: {}, plugins: [] }
   for (const id of m.plugins) {
+    if (pre.plugins.includes(id)) { rep.info(`kept ${id}: it was installed in this project before the workspace`); continue }
     const r = pluginUninstall(ctx, id)
     if (r.ok) rep.change(`uninstalled ${id}`)
     else if (r.result?.failureCode !== 'not_installed') rep.warn(`claude plugin uninstall ${id}: ${r.message}`)
@@ -29,6 +32,7 @@ export async function uninstall(ctx, rep) {
   // so it stays registered while another project uses it. This project's settings keys go either way (below).
   const others = otherProjectsUsing(ctx, m.marketplace.name)
   if (others.size) rep.info(`kept marketplace ${m.marketplace.name} registered for this user: ${others.size} other project(s) still use it`)
+  else if (pre.marketplace || pre.plugins.length) rep.info(`kept marketplace ${m.marketplace.name} registered: this project declared it before the workspace`)
   else {
     const mr = marketplaceRemove(ctx, m.marketplace.name)
     if (mr.ok) rep.change(`removed marketplace ${m.marketplace.name} (project scope)`)
@@ -76,12 +80,16 @@ export async function uninstall(ctx, rep) {
 }
 
 function keyLevel(ctx, rep, rel, f, m) {
+  const pre = m.preexisting ?? { marketplace: null, enabledPlugins: {}, plugins: [] }
   const abs = ctx.p(rel)
   const cur = readMaybe(abs)
   if (cur == null) return
   if (rel === '.claude/settings.json') {
     let s = readJsonFile(abs)
     s = removeMarketplaceKeys(removeDenies(s, m.addedDenies), m.marketplace.name)
+    // what the project had before the first install comes back (0.20.0: e.g. plugins it enabled by hand)
+    if (Object.keys(pre.enabledPlugins).length) s = { ...s, enabledPlugins: { ...(s.enabledPlugins ?? {}), ...pre.enabledPlugins } }
+    if (pre.marketplace) s = { ...s, extraKnownMarketplaces: { ...(s.extraKnownMarketplaces ?? {}), [m.marketplace.name]: pre.marketplace } }
     if (m.attributionAdded && isDeepStrictEqual(s.attribution, NO_ATTRIBUTION)) { const { attribution, ...rest } = s; s = rest }
     for (const id of m.disabledPlugins ?? []) {
       if (s.enabledPlugins?.[id] !== false) continue

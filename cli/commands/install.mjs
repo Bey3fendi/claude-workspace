@@ -6,13 +6,14 @@ import { preflight, findDuplicates, findRouterConflicts, dirtyTouchedFiles } fro
 import { listPlugins, marketplaceAdd, marketplaceRemove, marketplaceUpdate, otherProjectsUsing, pluginInstall, pluginUninstall, pluginEnable, pluginUpdate, projectInstall } from '../lib/claude.mjs'
 import { pinState, pushHistory, localPluginVersion } from '../lib/history.mjs'
 import { loadManifest, newManifest, snapshot, finalize, saveManifest } from '../lib/manifest.mjs'
-import { NO_ATTRIBUTION, addDenies, removeDenies, addRules } from '../lib/settings.mjs'
+import { NO_ATTRIBUTION, addDenies, removeDenies, addRules, removeRules, declaredSource } from '../lib/settings.mjs'
 import { wantedDenies } from '../lib/context.mjs'
 import { addTrust, isTrusted, originRemote, readUserSettings, removeTrust, trustLine, writeUserSettings } from '../lib/automode.mjs'
 import { upsertBlock } from '../lib/gitignore.mjs'
 import { OWNED, TARGETS, addImport, importState, removeImport, targetOf, workspaceMd } from '../lib/claude-md.mjs'
 import { CLAUDE_MEM_ID, claudeMemInstalls } from '../lib/claude-mem.mjs'
-import { FILES as MEMORY_FILES, TEMPLATES as MEMORY_TEMPLATES, MEMORY_ALLOWS } from '../../plugins/workspace-core/lib/md-memory.mjs'
+import { FILES as MEMORY_FILES, TEMPLATES as MEMORY_TEMPLATES } from '../../plugins/workspace-core/lib/md-memory.mjs'
+import { allowRules, layoutOf, presetBlock, templateVars } from '../../plugins/workspace-core/lib/layout.mjs'
 import { EXPLAIN_ALLOWS } from '../../plugins/workspace-core/lib/explain.mjs'
 import { readJsonFile, readMaybe, writeAtomic, writeJsonIfChanged, hashFile, UserError } from '../lib/util.mjs'
 
@@ -48,6 +49,11 @@ export async function install(ctx, rep, { repair = false } = {}) {
   const prevCmd = (v) => (typeof v === 'string' && v.trim() && v.length <= 500 ? v : null)
   const pick = (v, prev) => (v === false ? null : typeof v === 'string' ? v.trim() : prevCmd(prev))
   const checks = { stop: pick(o.stopCheck, prevMarker?.checks?.stop), edit: pick(o.editCheck, prevMarker?.checks?.edit) }
+  // Memory layout (0.20.0): --layout writes its preset; otherwise the previous block is kept as is (with any keys edited
+  // by hand); none means the project layout (.memory/), which older markers record as a plain string.
+  const prevMemory = prevMarker?.memory && typeof prevMarker.memory === 'object' && !Array.isArray(prevMarker.memory) ? prevMarker.memory : null
+  const memoryBlock = o.layout === 'project' ? null : o.layout ? (prevMemory?.layout === o.layout ? prevMemory : presetBlock(o.layout)) : prevMemory
+  const layout = layoutOf({ memory: memoryBlock })
   if (mdTarget) {
     const st = importState(readMaybe(ctx.p(mdTarget))?.toString('utf8') ?? '')
     if (st.state === 'malformed') throw new UserError(`${mdTarget} line ${st.problem.line}: ${st.problem.problem}. Fix or remove the claude-workspace markers there, then re-run (nothing was changed)`)
@@ -58,6 +64,7 @@ export async function install(ctx, rep, { repair = false } = {}) {
   if (dirty.length && !o.allowDirty) {
     throw new UserError(`uncommitted changes in files the workspace would modify: ${dirty.join(', ')}\n    commit or stash them, or re-run with --allow-dirty (a byte-exact backup is still taken)`)
   }
+  const firstInstall = !m // an older manifest has no `preexisting`: it was installed before 0.20.0 recorded it
   m ??= newManifest(ctx)
   snapshot(ctx, m, mdTarget ? [mdTarget] : [])
 
@@ -70,12 +77,23 @@ export async function install(ctx, rep, { repair = false } = {}) {
   const before = pinState(ctx, ctx.lock.plugins.filter((p) => p.enabled).map((p) => `${p.name}@${name}`), projectInstall)
   let settings = readJsonFile(ctx.p('.claude/settings.json'))
   const declared = settings.extraKnownMarketplaces?.[name]
+  // First install into a project that already declares this marketplace (e.g. its plugins were set up by hand): record
+  // what was there, so uninstall gives it back, and treat the declared source as the previous one.
+  if (firstInstall) {
+    m.preexisting = {
+      marketplace: declared ?? null,
+      enabledPlugins: Object.fromEntries(Object.entries(settings.enabledPlugins ?? {}).filter(([k]) => k.endsWith(`@${name}`))),
+      plugins: ctx.pluginIds.filter((id) => projectInstall(ctx, id)),
+    }
+  }
+  const adopted = !m.marketplace.source && declared ? declaredSource(declared.source) : null
+  const prevDeclared = m.marketplace.source || adopted
   if (!declared) {
     const r = marketplaceAdd(ctx, source)
     if (!r.ok) throw new UserError(`claude plugin marketplace add failed: ${r.message}`)
     rep.change(`marketplace ${name} declared in .claude/settings.json (source: ${source})`)
-  } else if (o.marketplace && m.marketplace.source && o.marketplace !== m.marketplace.source) {
-    if (!repair) throw new UserError(`marketplace ${name} is already declared from ${m.marketplace.source}; use \`repair --marketplace ${o.marketplace}\` to switch (update/rollback), or uninstall first`)
+  } else if (o.marketplace && prevDeclared && o.marketplace !== prevDeclared) {
+    if (!repair && m.marketplace.source) throw new UserError(`marketplace ${name} is already declared from ${m.marketplace.source}; use \`repair --marketplace ${o.marketplace}\` to switch (update/rollback), or uninstall first`)
     // Phase 6 update/rollback: re-point the marketplace at another ref (e.g. owner/repo#v0.8.0); pins below follow this CLI's lock.
     // The marketplace is one per-user registry entry, and removing it uninstalls its plugins in every
     // project. Record the other projects first and reinstall theirs after the re-add.
@@ -83,8 +101,8 @@ export async function install(ctx, rep, { repair = false } = {}) {
     const rm = marketplaceRemove(ctx, name)
     if (!rm.ok) throw new UserError(`could not re-point marketplace ${name}: ${rm.message}`)
     const add = marketplaceAdd(ctx, o.marketplace)
-    if (!add.ok) throw new UserError(`claude plugin marketplace add ${o.marketplace} failed: ${add.message} (the previous source was ${m.marketplace.source})`)
-    rep.change(`marketplace ${name} re-pointed: ${m.marketplace.source} -> ${o.marketplace}`)
+    if (!add.ok) throw new UserError(`claude plugin marketplace add ${o.marketplace} failed: ${add.message} (the previous source was ${prevDeclared})`)
+    rep.change(`marketplace ${name} re-pointed: ${prevDeclared} -> ${o.marketplace}`)
     for (const [path, ids] of others) {
       const failed = ids.filter((id) => ctx.pluginIds.includes(id) && !pluginInstall({ ...ctx, projectRoot: path }, id).ok)
       if (failed.length) rep.warn(`${path}: could not reinstall ${failed.join(', ')} after the re-point; run \`claude-workspace repair\` there`)
@@ -191,10 +209,17 @@ export async function install(ctx, rep, { repair = false } = {}) {
 
   // ---- md-memory and Explain allow rules: Claude writes .memory/ notes and .explain/ files without a prompt each time. They go in
   // the per-user settings.local.json: Claude Code ignores allow rules in the shared, committed settings.json.
-  const allow = addRules(readJsonFile(ctx.p('.claude/settings.local.json')), 'allow', [...MEMORY_ALLOWS, ...EXPLAIN_ALLOWS])
+  const wantAllows = [...allowRules(layout), ...EXPLAIN_ALLOWS]
+  const oldAllows = (m.addedAllows ?? []).filter((r) => !wantAllows.includes(r))
+  if (oldAllows.length) {
+    writeJsonIfChanged(ctx.p('.claude/settings.local.json'), removeRules(readJsonFile(ctx.p('.claude/settings.local.json')), 'allow', oldAllows))
+    rep.change(`removed ${oldAllows.length} permissions.allow rule(s) the memory layout no longer uses`)
+    m.addedAllows = m.addedAllows.filter((r) => !oldAllows.includes(r))
+  }
+  const allow = addRules(readJsonFile(ctx.p('.claude/settings.local.json')), 'allow', wantAllows)
   if (allow.added.length) {
     writeJsonIfChanged(ctx.p('.claude/settings.local.json'), allow.settings)
-    rep.change(`added ${allow.added.length} permissions.allow rule(s) for .memory/ and .explain/ to .claude/settings.local.json`)
+    rep.change(`added ${allow.added.length} permissions.allow rule(s) for the memory files and .explain/ to .claude/settings.local.json`)
   }
   m.addedAllows = [...new Set([...(m.addedAllows ?? []), ...allow.added])]
 
@@ -214,7 +239,7 @@ export async function install(ctx, rep, { repair = false } = {}) {
 
   // ---- CLAUDE.md: the owned file (always rewritten from the template) and the import block in the target
   let owned
-  try { owned = workspaceMd(ctx, { responseStyle, noAttribution }) } catch (e) { throw new UserError(e.message) }
+  try { owned = workspaceMd(ctx, { responseStyle, noAttribution, ...templateVars(layout) }) } catch (e) { throw new UserError(e.message) }
   if ((readMaybe(ctx.p(OWNED))?.toString('utf8') ?? null) !== owned) { writeAtomic(ctx.p(OWNED), owned); rep.change(`wrote ${OWNED}`) }
   // an import left in the other target by an earlier install with a different --claude-md
   for (const t of Object.values(TARGETS).filter((t) => t !== mdTarget && m.files[t])) {
@@ -241,7 +266,7 @@ export async function install(ctx, rep, { repair = false } = {}) {
     workspaceVersion: ctx.lock.workspaceVersion,
     marketplace: name,
     plugins: ctx.pluginIds,
-    memory: 'md-memory (.memory/, built into workspace-core)',
+    memory: memoryBlock ?? 'md-memory (.memory/, built into workspace-core)',
     claudeMd: { target: mdTarget, created: mdTarget ? !m.files[mdTarget]?.existedBefore : false, responseStyle },
     safetyDenies,
     noAttribution,
@@ -256,7 +281,8 @@ export async function install(ctx, rep, { repair = false } = {}) {
 
   // ---- md-memory files (project memory, meant to be committed). Created only when missing, never overwritten.
   m.memoryFiles ??= {}
-  for (const [k, rel] of Object.entries(MEMORY_FILES)) {
+  // The home layout has no .memory/ files: topics carry their own (written by Claude when there is something to record).
+  for (const [k, rel] of layout.layout === 'project' ? Object.entries(MEMORY_FILES) : []) {
     if (readMaybe(ctx.p(rel)) != null) continue
     writeAtomic(ctx.p(rel), MEMORY_TEMPLATES[k])
     m.memoryFiles[rel] = { createdHash: hashFile(ctx.p(rel)) }
