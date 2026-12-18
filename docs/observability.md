@@ -28,12 +28,14 @@ The workspace answers one question per task: **which installed capabilities did 
 
 | Footer term | Engine signal | What it does *not* prove |
 |---|---|---|
-| activated | `skill.prompt` (the skill's instructions entered the context) | that they were followed |
+| activated | the Skill tool call returned without error, or the person ran `/topic`, `/explain` or `/ci` (0.20.1; `skill.prompt` until 0.20.0) | that they were followed |
 | denied | Skill `tool.call` refused by a permission rule | — |
-| failed | `PostToolUseFailure` for the Skill tool, or a non-permission error | — |
-| context injected this session | content markers in hook-injected context (`session.append`, door `hook-context`) | that the integration shaped this task |
-| self-reported only | a skill named on the model's `Applied:` line with no `skill.prompt` this request | — |
-| activated but not reported | `skill.prompt` with no matching `Applied:` entry | — |
+| failed | the Skill tool call returned an error (0.20.1; `PostToolUseFailure` until 0.20.0) | — |
+| context injected this session | content markers in the context workspace-core attached itself at a conversation start or compaction (0.20.1; until 0.20.0 every hook's SessionStart context, read from `session.append`) | that the integration shaped this task |
+| self-reported only | a skill named on the model's `Applied:` line with no load recorded this request | — |
+| activated but not reported | a load recorded with no matching `Applied:` entry | — |
+
+Since 0.20.1 no signal comes from an event an organization's security plugin may skip (see README → *Organization accounts*), so the footer counts the same under a personal and a Team login. One consequence: context another plugin attaches at SessionStart (Ponytail's mode, for one) is no longer counted; Ponytail's level is read from its mode file instead.
 
 Installed or enabled is never reported as used.
 

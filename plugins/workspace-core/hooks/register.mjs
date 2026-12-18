@@ -12,7 +12,8 @@ import { classify, contractText, isFollowUp, restoreText } from '../lib/contract
 import { deniedSkills, trimListing } from '../lib/listing.mjs'
 import { codeFile, decide, denyText, editTarget, gatedFile, statesRootCause } from '../lib/gates.mjs'
 import { checksConfig, editCheckText, fillFile, outputTail, shouldStopCheck, stopBlockText } from '../lib/checks.mjs'
-import { CLOSE_TEXT, CODE_CLASSES, activeLevel, hasClosingLine, injectedLevel, promptLevel, reminderText } from '../lib/ponytail.mjs'
+import { CLOSE_TEXT, CODE_CLASSES, activeLevel, hasClosingLine, promptLevel, reminderText } from '../lib/ponytail.mjs'
+import { COMMANDS, ciText, explainText, startPrompt, topicText } from '../lib/commands.mjs'
 import { contextTokens, decidePressure, hasExternalPressureHook, thresholdFrom } from '../lib/pressure.mjs'
 import { executionNote } from '../lib/execution.mjs'
 import { capRequest } from '../lib/subagent-cap.mjs'
@@ -49,9 +50,16 @@ const SOURCE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']
 const freshPt = () => ({ reminded: false, edited: false, closeAsked: false })
 const freshMem = (o = {}) => ({ edited: [], wrote: { session: false, decisions: false, context: false }, cmdStart: ex.commands.length, heads: { decisions: [], context: [] }, contextAt: null, staleAsked: false, resumeAsked: false, sessionAt: null, gitAt: null, title: '', logged: false, nudged: false, notes: null, ...o })
 let req = { class: null, reason: null, text: '', last: '', denies: 0, released: false, gates: true, contracts: true, skills: [], mem: freshMem(), pt: freshPt() }
-// Ponytail (lib/ponytail.mjs): its level as last announced in its own injected text, or set by the user's
-// /ponytail <level> or "stop ponytail". null = not seen this session (not installed, or not injected yet).
-let pt = { level: null }
+// Ponytail (lib/ponytail.mjs): its level as Ponytail's own mode file has it (0.20.1), or set by the user's
+// /ponytail <level> or "stop ponytail". null = off or not installed.
+let pt = { level: null, fileLevel: undefined } // fileLevel: what Ponytail's mode file said at the last read
+// Conversation boundaries (0.20.1). An organization's security plugin may skip classic.SessionStart and
+// session.compact, so a new conversation (start, /clear) is seen as a new session id, and a compaction as a new
+// summary row in the conversation itself (docs/v0.20.1-org-policy-design.md §5.2). `handled` holds the summary rows
+// already acted on; `interactive` says whether a queued prompt has a session to go to (false under `claude -p`).
+let conv = { sid: undefined, handled: new Set(), interactive: false } // sid undefined: no boundary check yet
+const SUMMARY_RE = /^This session is being continued from a previous conversation/
+const COMPACT_CMD_RE = /<command-name>\/compact<\/command-name>/
 // CW_OFF=1: workspace-core is inert for this session (demos, product runs): nothing is added to the conversation,
 // nothing is held, the skill listing is not trimmed, no footer. The local event log still records (session.start
 // carries off: true); the subagent cap stays. Read once per process.
@@ -158,15 +166,17 @@ const rootRel = (root, path) => { const r = String(root ?? '').replace(/\/+$/, '
 const statusText = () =>
   `cw ${st.model ? st.model.replace(/^claude-/, '') : '?'}${st.effort ? `/${st.effort}` : ''} · skills ${st.skills} · req ${st.requests}`
 
-// Explain: when the developer runs /explain, capture the change record by code and hand it to the skill.
-// /ci (skills/ci): fixing a CI failure is a debugging request. A slash command skips prompt.submit's classifier,
-// so the request starts here: the debug contract (systematic-debugging), Ponytail's rule when it is active, and
-// the root-cause gate on source edits. (Called from the skill.prompt hook.)
-async function ciPrompt($, e, r) {
-  if (typeof r?.text !== 'string' || e.agentId !== undefined || (await isOff($))) return r
+// The commands /topic, /explain, /ci (0.20.1; skills with a skill.prompt hook until 0.20.0). Each returns
+// { line, loaded, start }: the one line the person sees, what the model reads after the command's instructions,
+// and whether the workspace then starts the model on it (§5.1).
+
+// /ci: fixing a CI failure is a debugging request. A slash command skips prompt.submit's classifier, so the request
+// starts here: the debug contract (systematic-debugging), Ponytail's rule when it is active, and the root-cause gate
+// on source edits.
+async function ciRun($) {
   const gates = (await $.env.get('CW_GATES')) !== '0'
   const contracts = (await $.env.get('CW_CONTRACTS')) !== '0'
-  req = { class: 'debug', reason: 'ci', text: '', last: '', denies: 0, released: false, gates, contracts, skills: [e.skill], pt: freshPt(),
+  req = { class: 'debug', reason: 'ci', text: '', last: '', denies: 0, released: false, gates, contracts, skills: ['workspace-core:ci'], pt: freshPt(),
     // the memory snapshots prompt.submit took for this same prompt stay (the stale-notes check and the autolog compare against them)
     mem: freshMem({ cmdStart: req.mem.cmdStart, heads: req.mem.heads, contextAt: req.mem.contextAt, sessionAt: req.mem.sessionAt, gitAt: req.mem.gitAt, title: 'CI check and fix (/ci)' }) }
   const level = (await $.env.get('CW_PONYTAIL')) === '0' ? null : activeLevel(pt.level)
@@ -179,20 +189,18 @@ async function ciPrompt($, e, r) {
     await flush(sink, sink.record('ponytail', { action: 'remind', via: 'contract', level }), (p, b) => $.fs.write(p, b))
   }
   await flush(sink, sink.record('classify', { class: 'debug', reason: 'ci', contract: contracts }), (p, b) => $.fs.write(p, b))
-  return add.length ? { ...r, text: `${r.text}\n\n${add.join('\n\n')}` } : r
+  return { line: 'CI check started as a debugging request: the root-cause gate holds the first source edit until the cause is written.', loaded: add.join('\n\n'), start: true }
 }
 
-// /topic <t> (skills/topic, 0.20.0): load a topic of the home layout by code: its resume block, its decision titles and
-// the facts recorded since the block was written (from every session's state file), and make it the current topic.
-// (Called from the skill.prompt hook.)
-async function topicPrompt($, e, r) {
-  if (typeof r?.text !== 'string' || e.agentId !== undefined || (await isOff($))) return r
-  const say = (t) => ({ ...r, text: `${r.text}\n\n${t}` })
-  if ((await $.env.get('CW_MEMORY')) === '0') return say('[workspace: topic] Memory is turned off (CW_MEMORY=0), so nothing was loaded. Tell the developer in one line.')
+// /topic <t>: load a topic of the home layout by code: its resume block, its decision titles and the facts recorded
+// since the block was written (from every session's state file), and make it the current topic.
+async function topicRun($, args) {
+  const none = (line) => ({ line, loaded: `[workspace: topic] ${line} Nothing was loaded.`, start: false })
+  if ((await $.env.get('CW_MEMORY')) === '0') return none('Memory is turned off (CW_MEMORY=0), so /topic loads nothing.')
   const root = await $.session.root().catch(() => null)
   const layout = root ? await layoutFor($, root) : null
-  if (!layout?.topics) return say('[workspace: topic] This project has no topics: its memory layout (.claude/workspace.json) has none, so there is nothing to load. Tell the developer in one line.')
-  const arg = (r.text.match(/^Topic:[ \t]*(.*)$/m)?.[1] ?? '').trim()
+  if (!layout?.topics) return none('This project has no topics: its memory layout (.claude/workspace.json) has none.')
+  const arg = String(args ?? '').trim()
   let entries = []
   try { entries = await $.fs.list(`${root}/${layout.topics}`) } catch { entries = [] }
   const topics = entries.filter((x) => x?.kind !== 'file' && x?.name && !x.name.startsWith('.')).map((x) => x.name).sort()
@@ -207,9 +215,10 @@ async function topicPrompt($, e, r) {
   const hits = arg ? matchTopic(arg, topics) : []
   if (hits.length !== 1) {
     await flush(sink, sink.record('memory', { action: 'topic', found: false, matches: hits.length }), (p, b) => $.fs.write(p, b))
-    if (!topics.length) return say(`[workspace: topic] There are no topic folders in ${layout.topics}/ yet. Tell the developer in one line.`)
+    if (!topics.length) return none(`There are no topic folders in ${layout.topics}/ yet.`)
     const why = !arg ? 'No topic was named.' : hits.length ? `"${arg}" matches more than one topic.` : `No topic matches "${arg}".`
-    return say(`[workspace: topic] ${why} Nothing was loaded. Topics:\n${await listing(hits.length ? hits : topics)}`)
+    const list = await listing(hits.length ? hits : topics)
+    return { line: `${why} Topics:\n${list}\nRun /topic <name>.`, loaded: `[workspace: topic] ${why} Nothing was loaded. Topics:\n${list}`, start: false }
   }
   const t = hits[0]
   const rel = `${layout.topics}/${t}/${layout.resume}`
@@ -234,22 +243,23 @@ async function topicPrompt($, e, r) {
   parts.push(block ? `Resume block (${rel}):\n\n${block.text}` : `${rel} has no "## Resume here" block. Its first lines:\n\n${status.split('\n').slice(0, 60).join('\n').trim() || '(empty or missing)'}`)
   parts.push(heads.length ? `Decision titles in ${decRel} (read a section only when it matters to the next step):\n${heads.map((h) => `- ${h}`).join('\n')}` : `No decisions recorded${decRel ? ` in ${decRel}` : ''}.`)
   parts.push(recs.length ? `Changes recorded since ${block?.asOf ?? 'the start'} (newest first; facts only, written by the workspace):\n${recs.map(recordLine).join('\n')}` : 'No changes recorded since the block was written.')
-  return say(parts.join('\n\n'))
+  const line = `Loaded topic ${t}: ${block ? `resume block as of ${block.asOf ?? 'no date'}` : 'no resume block (first lines of its status file)'}, ${heads.length} decision${heads.length === 1 ? '' : 's'}, ${recs.length} change${recs.length === 1 ? '' : 's'} since.`
+  return { line, loaded: parts.join('\n\n'), start: true }
 }
 
-// (Called from the skill.prompt hook: one unmatched hook per event.)
-async function explainPrompt($, e, r) {
-  if (e.pluginName !== 'workspace-core' || !/(^|:)explain$/.test(e.skill ?? '') || typeof r?.text !== 'string') return r
-  if ((await $.env.get('CW_EXPLAIN')) === '0') return { ...r, text: `${r.text}\n\nExplain is turned off (CW_EXPLAIN=0). Tell the developer; write no file.` }
+// /explain [target]: capture the change record by code; the model writes the explanation from it.
+async function explainRun($, args) {
+  const none = (line) => ({ line, loaded: `${line} Write no file.`, start: false })
+  if ((await $.env.get('CW_EXPLAIN')) === '0') return none('Explain is turned off (CW_EXPLAIN=0).')
   const root = await $.session.root().catch(() => null)
-  const target = parseTarget(r.text)
-  if (!root || target?.invalid) return { ...r, text: `${r.text}\n\nCannot explain ${target?.invalid ? `"${target.invalid}" (not a commit name)` : 'here (no project root)'}. Tell the developer; write no file.` }
+  const target = parseTarget(`Target: ${String(args ?? '').trim()}`)
+  if (!root || target?.invalid) return none(`Cannot explain ${target?.invalid ? `"${target.invalid}" (not a commit name)` : 'here (no project root)'}.`)
   const git = async (argv) => { try { const x = await $.process.run(['git', '-c', 'core.quotePath=false', ...argv], { cwd: root }); return x.exitCode === 0 ? x.stdout : null } catch { return null } }
   let base
   if (target) base = ['show', '--format=', '-M', target]
   else base = (await git(['rev-parse', '--verify', '-q', 'HEAD'])) !== null ? ['diff', '-M', 'HEAD'] : ['diff', '-M', '--cached']
   const numstat = await git([...base, '--numstat', ...EXPLAIN_EXCLUDES])
-  if (numstat === null) return { ...r, text: `${r.text}\n\ngit could not read ${target ?? 'the changes'}. Tell the developer; write no file.` }
+  if (numstat === null) return none(`git could not read ${target ?? 'the changes'}.`)
   const hunks = parseHunks(await git([...base, '-U0', ...EXPLAIN_EXCLUDES]))
   const diff = (await git([...base, '-U3', ...EXPLAIN_EXCLUDES])) ?? ''
   const decisions = newDecisions(await git([...base, '-U0', '--', '.memory/decisions.md']))
@@ -269,7 +279,27 @@ async function explainPrompt($, e, r) {
     tracker.explain({ unit, files: rec.files.length })
   }
   await flush(sink, sink.record('explain', { action: 'record', unit: rec.files.length ? unit : null, target: rec.target, files: rec.files.length, commands: rec.commands.length, verified: rec.verifiedAfterLastEdit !== false }), (p, b) => $.fs.write(p, b))
-  return { ...r, text: r.text + recordText(rec, rel, diff) }
+  const line = rec.files.length ? `Change record ${unit}: ${rec.files.length} file${rec.files.length === 1 ? '' : 's'}${rec.target ? ` in ${rec.target}` : ''}.` : `No changes to explain${rec.target ? ` in ${rec.target}` : ''}.`
+  return { line, loaded: recordText(rec, rel, diff).trim(), start: rec.files.length > 0 }
+}
+
+// One command run: the boundary context when due, the command's instructions, what it loaded; then start the model.
+async function runCommand($, e, name) {
+  if (await isOff($)) return { text: 'workspace-core is off in this session (CW_OFF=1).' }
+  const b = await boundaries($, 40)
+  await ponytailFromFile($)
+  const lead = await boundaryContext($, b, { restoreContract: false })
+  const out = name === 'topic' ? await topicRun($, e.args) : name === 'explain' ? await explainRun($, e.args) : await ciRun($)
+  const text = { topic: topicText, explain: explainText, ci: ciText }[name]
+  st.skills++
+  tracker.skillPrompt(`workspace-core:${name}`)
+  if (!req.skills.includes(`workspace-core:${name}`)) req.skills.push(`workspace-core:${name}`)
+  if (name !== 'explain') ex.skills = [...ex.skills, `workspace-core:${name}`].slice(-30)
+  await flush(sink, sink.record('command', { name, start: out.start }), (p, w) => $.fs.write(p, w))
+  $.ui.status(statusText())
+  if (out.start) startAfterCommand($, name, e.args)
+  const tail = out.start && !conv.interactive ? ' Send a message to start.' : ''
+  return { text: `${out.line}${tail}`, context: [...lead, `${text(e.args)}\n${out.loaded}`] }
 }
 
 // Explain: check a written explanation against its record (mechanical). Feedback rides on the tool result,
@@ -359,7 +389,7 @@ async function bashEdits($, e, root, before) {
 // CW_CHECKS=0 turns both off. A command runs with `sh -c` in the project root; $ calls do not count
 // against the hook's 10 s budget, so a test suite may take up to the timeout.
 let CHECKS = null
-const pendingChecks = [] // files changed through Bash, edit-checked at that command's PostToolUse
+const pendingChecks = [] // files changed through Bash, edit-checked when that command's call returns (bashContext)
 async function checksFor($, root) {
   let off = false
   try { off = (await $.env.get('CW_CHECKS')) === '0' } catch {}
@@ -390,9 +420,8 @@ async function stopCheck($, root) {
   return stopBlockText(stop, x.exit, x.tail)
 }
 // Edit check: after a code edit (Edit tools, or files a Bash command changed), run on each file (at most 5 per call).
-async function editCheck($, e) {
-  const files = SOURCE_EDIT_TOOLS.has(e?.tool_name) ? [e.tool_input?.file_path ?? e.tool_input?.notebook_path]
-    : e?.tool_name === 'Bash' ? pendingChecks.splice(0) : []
+async function editCheck($, files, agentId) {
+  files = (files ?? []).filter((f) => typeof f === 'string' && f)
   if (!files.length) return []
   const root = await $.session.root().catch(() => null)
   const { edit } = await checksFor($, root)
@@ -402,7 +431,7 @@ async function editCheck($, e) {
   const out = []
   for (const [rel, cmd] of cmds) {
     const x = await runCheck($, root, cmd, 60_000)
-    await flush(sink, sink.record('edit-check', { exit: x.exit, status: x.status ?? null, agentId: e.agent_id ?? null }), (p, b) => $.fs.write(p, b))
+    await flush(sink, sink.record('edit-check', { exit: x.exit, status: x.status ?? null, agentId: agentId ?? null }), (p, b) => $.fs.write(p, b))
     if (x.exit) out.push(editCheckText(cmd, rel, x.exit, outputTail(x.tail, '', 30, 3000)))
   }
   return out
@@ -494,6 +523,238 @@ async function memoryEnd($, e, root) {
   return null
 }
 
+// ---- 0.20.1: channels an organization's security plugin lets through (docs/v0.20.1-org-policy-design.md) ----
+
+// Conversation boundaries (§5.2), checked at each human prompt, each main-loop tool call and each command: a new
+// session id is a new conversation (`startup` the first time in this process, then `clear`); a summary row not seen
+// before is a compaction. A summary present at a process's first check (`claude --resume` of a compacted session)
+// is noted, not acted on. `last`: how many of the newest rows to read (10 at a tool call, 40 at a prompt).
+async function boundaries($, last) {
+  let sid = null
+  try { sid = await $.session.id() } catch { sid = null }
+  const out = { start: null, compacted: false, manual: false, rows: [] }
+  if (sid !== conv.sid) { out.start = conv.sid === undefined ? 'startup' : 'clear'; conv.sid = sid }
+  let rows = []
+  try { const m = await $.session.messages({ last }); rows = Array.isArray(m) ? m : [] } catch { rows = [] }
+  out.rows = rows
+  for (const [i, s] of rows.entries()) {
+    if (s?.role !== 'user' || !SUMMARY_RE.test(String(s.text ?? ''))) continue
+    const id = s.uuid ?? String(s.text).slice(0, 300)
+    if (conv.handled.has(id)) continue
+    conv.handled.add(id)
+    if (!out.start) {
+      out.compacted = true
+      // /compact's own row is next to its summary row (after it in a real transcript); one left from an earlier
+      // /compact further back does not make a later automatic compaction manual.
+      const cmd = (x) => x?.role === 'user' && COMPACT_CMD_RE.test(String(x?.text ?? ''))
+      out.manual = cmd(rows[i - 1]) || rows.slice(i + 1, i + 4).some(cmd)
+    }
+  }
+  return out
+}
+
+// What classic.SessionStart did until 0.20.0, for the main conversation, at a boundary: the plan-execution note, the
+// CLAUDE.md record, the memory rules and session.md, the usage-report rule (once a system-prompt section), and after a
+// compaction the topic's resume block, the mechanical snapshot (automatic compactions) and, when `restoreContract`,
+// the active request's contract. Returns the texts to add as context.
+async function boundaryContext($, b, { restoreContract }) {
+  if (!b.start && !b.compacted) return []
+  const source = b.start ?? 'compact'
+  ctx.tokens = 0; ctx.pending = null; ctx.noted = false
+  if (source !== 'startup') {
+    tracker.contextReset()
+    await flush(sink, sink.record('context.reset', { source }), (p, w) => $.fs.write(p, w))
+  }
+  const add = []
+  const exec = executionNote({ disabled: (await $.env.get('CW_PLAN_EXECUTION')) === '0' })
+  if (exec) add.push(exec)
+  const root = await $.session.root().catch(() => null)
+  let viaClaudeMd = false
+  if (root) {
+    viaClaudeMd = importsWorkspace(await readText($, `${root}/CLAUDE.md`)) || importsWorkspace(await readText($, `${root}/CLAUDE.local.md`))
+    const karpathy = viaClaudeMd && (await readText($, `${root}/${OWNED}`)).includes(KARPATHY_HEADING)
+    if (karpathy) tracker.injection({ claudeMd: 1 })
+    if (source === 'startup') await flush(sink, sink.record('claude-md', { imported: viaClaudeMd, karpathy }), (p, w) => $.fs.write(p, w))
+  }
+  if ((await $.env.get('CW_MEMORY')) !== '0') {
+    mem.injected = new Map()
+    if (req.mem) req.mem.notes = null
+    const layout = root ? await layoutFor($, root) : null
+    const text = root ? sessionStartText(layout.session ? await readText($, `${root}/${layout.session}`) : '', { rules: !viaClaudeMd, layout }) : null
+    if (text) {
+      add.push(text)
+      await flush(sink, sink.record('memory', { action: 'session-start', source, len: text.length }), (p, w) => $.fs.write(p, w))
+    }
+    if (root && b.compacted && !b.manual) await compactSnapshot($, root, layout)
+    // Home layout: after a compaction the current topic's resume block and this conversation's records since it come back.
+    if (root && layout.topics) {
+      const st0 = await stateFor($, root)
+      if (st0?.topic && b.compacted) {
+        const t = st0.topic
+        const rel = `${layout.topics}/${t}/${layout.resume}`
+        const block = resumeBlock(await readText($, `${root}/${rel}`))
+        const recs = recordsSince([st0], t, block?.asOf ?? null, 8)
+        const parts = [`[md-memory] Current topic: ${t}. Its resume block (${rel}), as it is on disk now:`, block ? block.text : '(no "## Resume here" block yet)']
+        if (recs.length) parts.push(`Changes recorded in this conversation${block?.asOf ? ` since ${block.asOf}` : ''} (newest first):\n${recs.map(recordLine).join('\n')}`)
+        const restore = parts.join('\n\n')
+        add.push(restore)
+        await flush(sink, sink.record('memory', { action: 'topic-restore', len: restore.length, records: recs.length }), (p, w) => $.fs.write(p, w))
+      }
+    }
+  }
+  if (b.compacted && restoreContract && req.contracts && req.class) {
+    const text = restoreText(req.class, { invoked: req.skills, rootCauseStated: req.class === 'debug' && statesRootCause(req.text), ponytail: !!activeLevel(pt.level) && (await $.env.get('CW_PONYTAIL')) !== '0', reason: req.reason })
+    if (text) {
+      add.push(text)
+      await flush(sink, sink.record('compact.restore', { class: req.class, len: text.length, invoked: req.skills.length }), (p, w) => $.fs.write(p, w))
+    }
+  }
+  add.push(USAGE_INSTRUCTION)
+  // Injected-context evidence (once session.append): this text, and the other plugins' text in the newest rows.
+  const markers = markerCounts([...add, ...b.rows.map((x) => String(x?.text ?? ''))].join('\n'))
+  if (Object.keys(markers).length) {
+    tracker.injection(markers)
+    await flush(sink, sink.record('injection', { hookEvent: `boundary:${source}`, len: add.join('\n').length, markers }), (p, w) => $.fs.write(p, w))
+  }
+  return add
+}
+
+// The mechanical snapshot an automatic compaction leaves (classic.PreCompact until 0.20.0), written when the compaction
+// is seen. Nothing edits files between the compaction and that moment, so it holds the same facts.
+async function compactSnapshot($, root, layout) {
+  const git = async (argv) => { try { const x = await $.process.run(['git', ...argv], { cwd: root }); return x.exitCode === 0 ? x.stdout.trim() : '' } catch { return '' } }
+  if (!layout.session) {
+    const st0 = await stateFor($, root)
+    if (!st0) return
+    await saveState($, addRecord(st0, compactRecord({ at: stampOf(), topic: st0.topic, lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })))
+    await flush(sink, sink.record('memory', { action: 'snapshot', to: 'state' }), (p, w) => $.fs.write(p, w))
+    return
+  }
+  const block = snapshotBlock({ stamp: stampOf(), trigger: 'auto', lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })
+  const [max, chars] = await sessionCaps($)
+  await $.fs.write(`${root}/${layout.session}`, trimSession(appendBlock(await readText($, `${root}/${layout.session}`), block), max, chars))
+  await flush(sink, sink.record('memory', { action: 'snapshot' }), (p, w) => $.fs.write(p, w))
+}
+
+// Ponytail's level from its own mode file (§5.5): <config>/ponytail-modes/<sha256(project dir)>, as Ponytail's
+// readMode() reads it; no file is off. Replaces reading its injected text (session.append, 0.20.0).
+async function ponytailFromFile($) {
+  try {
+    const root = await $.session.root().catch(() => null)
+    if (!root) return
+    const dir = (await $.env.get('CLAUDE_CONFIG_DIR')) || `${(await $.env.get('HOME')) ?? ''}/.claude`
+    const key = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(root)))].map((x) => x.toString(16).padStart(2, '0')).join('')
+    const level = activeLevel((await readText($, `${dir}/ponytail-modes/${key}`)).trim().toLowerCase())
+    // Only a change of the file moves the level: a level the person set by prompt ("stop ponytail") holds until
+    // Ponytail writes its file again, even where Ponytail's own hook does not run.
+    if (level === pt.fileLevel) { if (activeLevel(pt.level)) tracker.injection({ ponytail: 1 }); return }
+    pt.fileLevel = level
+    if (level !== pt.level) {
+      pt.level = level
+      if (level) await flush(sink, sink.record('ponytail', { action: 'level', level }), (p, w) => $.fs.write(p, w))
+    }
+    if (level) tracker.injection({ ponytail: 1 })
+  } catch (err) { await flush(sink, hookFailed('prompt.submit', err, 'ponytail-level'), (p, w) => $.fs.write(p, w)) }
+}
+
+// What classic.PostToolUse added beside a tool result until 0.20.0 (§4): Ponytail's rule at the request's first source
+// edit, the edit check, and the memory sections for the touched file. `e` is the tool.call input. Bash results go
+// through bashContext, after its edits are known.
+async function toolContext($, e, r) {
+  if (r?.deny !== undefined) return []
+  const add = []
+  const path = e.file_path ?? e.notebook_path
+  const sourceEdit = SOURCE_EDIT_TOOLS.has(e.tool) && gatedFile(path) && r?.isError !== true
+  add.push(...(await ponytailReminder($, e, sourceEdit)))
+  if (SOURCE_EDIT_TOOLS.has(e.tool) && r?.isError !== true) add.push(...(await editCheck($, [path], e.agentId)))
+  if (MEMORY_TOOLS.has(e.tool) && r?.isError !== true && (await $.env.get('CW_MEMORY')) !== '0') {
+    const root = await $.session.root().catch(() => null)
+    const rel = relPath(root, path)
+    const layout = rel ? await layoutFor($, root) : null
+    if (rel && !memoryKind(layout, rel)) {
+      const all = sectionsOf(await notesFor($, root, layout), layout)
+      const seen = seenBy(e.agentId)
+      const hits = matchSections(all, rel, seen)
+      if (hits.length) {
+        for (const h of hits) seen.add(h.id)
+        await flush(sink, sink.record('memory', { action: 'inject', sections: hits.length, agentId: e.agentId ?? null }), (p, w) => $.fs.write(p, w))
+        add.push(injectText(rel, hits))
+      }
+    }
+  }
+  return add
+}
+// The Bash share of it: files a command changed count as edits (bashEdits ran first).
+async function bashContext($, e) {
+  const add = [...(await ponytailReminder($, e, !!req.pt.bashEdit))]
+  if (pendingChecks.length) add.push(...(await editCheck($, pendingChecks.splice(0), e.agentId)))
+  return add
+}
+// Ponytail's core rule for a request with no code contract: once, after its first source edit in the main loop.
+async function ponytailReminder($, e, sourceEdit) {
+  const level = activeLevel(pt.level)
+  if (!level || e.agentId !== undefined || req.pt.reminded || !sourceEdit || (await $.env.get('CW_PONYTAIL')) === '0') return []
+  req.pt.reminded = true
+  tracker.ponytail({ reminded: 'edit', level })
+  await flush(sink, sink.record('ponytail', { action: 'remind', via: 'edit', level }), (p, w) => $.fs.write(p, w))
+  return [reminderText(level)]
+}
+
+// What classic.Stop did until 0.20.0 (§5.4), at turn.complete of a main-loop answer: the stop check, then the memory end
+// (autolog, resume-block check, nudge, stale notes) or Ponytail's closing ask, then the session.md trim. Returns the text
+// that Stop sent Claude back with, or null. `followUp`: this turn answered the workspace's own follow-up (Stop's
+// stop_hook_active).
+async function endOfRequest($, followUp) {
+  const root = await $.session.root().catch(() => null)
+  const e = { stop_hook_active: followUp }
+  let failed = null
+  if (root) { try { failed = await stopCheck($, root) } catch (err) { failed = null; await flush(sink, hookFailed('turn.complete', err, 'stop-check'), (p, w) => $.fs.write(p, w)) } }
+  if (failed) return failed
+  if ((await $.env.get('CW_MEMORY')) === '0') return ponytailClose($, e).catch(async (err) => { await flush(sink, hookFailed('turn.complete', err, 'ponytail-close'), (p, w) => $.fs.write(p, w)); return null })
+  if (!root) return null
+  const layout = await layoutFor($, root)
+  let nudge = null
+  try { nudge = await memoryEnd($, e, root) } catch (err) { nudge = null; await flush(sink, hookFailed('turn.complete', err, 'memory-end'), (p, w) => $.fs.write(p, w)) }
+  if (nudge) return nudge
+  let ask = null
+  try { ask = await ponytailClose($, e) } catch (err) { ask = null; await flush(sink, hookFailed('turn.complete', err, 'ponytail-close'), (p, w) => $.fs.write(p, w)) }
+  if (layout.session) {
+    const p = `${root}/${layout.session}`
+    const text = await readText($, p)
+    const [max, chars] = await sessionCaps($)
+    const out = trimSession(text, max, chars)
+    if (text && out !== text) {
+      await $.fs.write(p, out)
+      await flush(sink, sink.record('memory', { action: 'trim' }), (p2, w) => $.fs.write(p2, w))
+    }
+  }
+  return ask
+}
+
+// A follow-up the workspace sends after an answer (Stop's block until 0.20.0): queued as a prompt the transcript
+// names the plugin for. Where nothing can be queued (`claude -p`), the text is returned for the footer instead.
+async function queueFollowUp($, text) {
+  try {
+    await $.prompt.submit({ text })
+    req.followQueued = true
+    await flush(sink, sink.record('follow-up', { queued: true, len: text.length }), (p, w) => $.fs.write(p, w))
+    return null
+  } catch {
+    await flush(sink, sink.record('follow-up', { queued: false, len: text.length }), (p, w) => $.fs.write(p, w))
+    return `[workspace] ${text}`
+  }
+}
+
+// After a command's answer, queue the prompt that starts the model on it (interactive sessions; §5.1). A plugin's
+// prompt cannot be submitted from inside command.run (it would wait on the turn that hook holds), hence the timer.
+function startAfterCommand($, name, args) {
+  if (!conv.interactive) return
+  $.clock.after(300, async () => {
+    try { await $.prompt.submit({ text: startPrompt(name, args) }) }
+    catch (err) { await flush(sink, hookFailed('command.run', err, `start ${name}`), (p, w) => $.fs.write(p, w)) }
+  })
+}
+
 export const register = (on) => {
   on('session.start', async ($, e, next) => {
     await fault($, 'session.start', 'before')
@@ -506,6 +767,14 @@ export const register = (on) => {
       await flush(sink, w, (p, b) => $.fs.write(p, b))
       $.ui.status(statusText())
     } catch (err) { sink.fail(); await flush(sink, hookFailed('session.start', err, 'setup'), (p, b) => $.fs.write(p, b)) }
+    conv.interactive = !!e.isInteractive
+    // /topic, /explain, /ci (lib/commands.mjs). A name the engine refuses is recorded, so doctor's hook-errors shows it.
+    try { await $.command.register({ name: 'topic', description: COMMANDS.topic.description, argumentHint: COMMANDS.topic.argumentHint }) }
+    catch (err) { await flush(sink, hookFailed('session.start', err, 'command topic'), (p, b) => $.fs.write(p, b)) }
+    try { await $.command.register({ name: 'explain', description: COMMANDS.explain.description, argumentHint: COMMANDS.explain.argumentHint }) }
+    catch (err) { await flush(sink, hookFailed('session.start', err, 'command explain'), (p, b) => $.fs.write(p, b)) }
+    try { await $.command.register({ name: 'ci', description: COMMANDS.ci.description, argumentHint: COMMANDS.ci.argumentHint }) }
+    catch (err) { await flush(sink, hookFailed('session.start', err, 'command ci'), (p, b) => $.fs.write(p, b)) }
     return r
   }).catch(async ($, e, next) => {
     if (!sink.state.dir) { try { await setupSink($) } catch {} }
@@ -521,21 +790,15 @@ export const register = (on) => {
     return r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('session.end', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
 
-  // One cached, session-scoped section (after the shared prefix, so the shared cache is untouched).
-  on('prompt.compose', async ($, e, next) => {
-    await fault($, 'prompt.compose', 'before')
-    const r = await next(e)
-    await fault($, 'prompt.compose', 'after')
-    if (await isOff($)) return r
-    return { ...r, sections: [...r.sections, { id: 'workspace-core:usage-report', text: USAGE_INSTRUCTION, scope: 'session' }] }
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('prompt.compose', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
   // Phase 3 (advise): classify the user's prompt locally and attach a short workflow contract as
   // model-only context. Only the class is recorded, never the prompt text.
   on('prompt.submit', async ($, e, next) => {
     await fault($, 'prompt.submit', 'before')
     const human = !e.command && !e.isMeta && ['composer', 'bridge', 'sdk'].includes(e.origin?.kind)
     if (!human || (await isOff($))) { const r0 = await next(e); await fault($, 'prompt.submit', 'after'); return r0 }
+    // 0.20.1: a new conversation or a compaction since the last check (§5.2); Ponytail's level from its mode file.
+    const bnd = await boundaries($, 40)
+    await ponytailFromFile($)
     const switched = promptLevel(e.text)
     if (switched) pt.level = switched
     ex.requests = [...ex.requests, short(e.text ?? '', 300)].slice(-10)
@@ -550,6 +813,9 @@ export const register = (on) => {
     const carried = followUp && prev.class === 'debug' && (prev.released || statesRootCause(prev.text))
     req = { class: c.class, reason: c.reason, text: '', last: '', denies: 0, released: carried, gates, contracts, skills: followUp ? [...prev.skills] : [], mem: freshMem({ title: requestTitle(e.text, redact) }), pt: freshPt() }
     const level = (await $.env.get('CW_PONYTAIL')) === '0' ? null : activeLevel(pt.level)
+    // The boundary context first: its snapshot of an automatic compaction lands before this request's memory snapshots.
+    // No contract restore here: this prompt gets its own contract (a follow-up's restores it).
+    const lead = await boundaryContext($, bnd, { restoreContract: false })
     if ((await $.env.get('CW_MEMORY')) !== '0') {
       const root = await $.session.root().catch(() => null)
       if (root) {
@@ -562,7 +828,7 @@ export const register = (on) => {
         req.mem.gitAt = await gitStatus($, root)
       }
     }
-    const add = []
+    const add = [...lead]
     if (contracts) {
       const text = !c.class ? null
         : followUp ? restoreText(c.class, { invoked: req.skills, rootCauseStated: carried, ponytail: !!level, reason: c.reason, followUp: true })
@@ -692,7 +958,17 @@ export const register = (on) => {
       // Check note (footer): the time of the last edit to code a test could cover (any agent; markup and styles left out).
       if (r?.deny === undefined && r?.isError !== true && checkableEdit(editTarget(e))) req.codeEditAt = Date.now()
       try { await memoryTrack($, e, r) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'memory-track'), (p, b) => $.fs.write(p, b)) }
-      try { return await explainCheck($, e, r) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'explain-check'), (p, b) => $.fs.write(p, b)); return r }
+      let out = r
+      try { out = await explainCheck($, e, r) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'explain-check'), (p, b) => $.fs.write(p, b)) }
+      // 0.20.1: what classic.PostToolUse added (Bash: its own hook, after its edits are known), and a compaction in the
+      // middle of the turn, seen at the next main-loop call (§5.2): its restore rides on this result.
+      // The boundary first: after a compaction the seen sets start over, so the file touched here gets its notes again.
+      const add = []
+      if (e.agentId === undefined && r?.deny === undefined) {
+        try { add.push(...(await boundaryContext($, await boundaries($, 10), { restoreContract: true }))) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'boundary'), (p, b) => $.fs.write(p, b)) }
+      }
+      if (e.tool !== 'Bash') { try { add.push(...(await toolContext($, e, r))) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'tool-context'), (p, b) => $.fs.write(p, b)) } }
+      return add.length && out?.deny === undefined ? { ...out, context: [...(out?.context ?? []), ...add] } : out
     }
     let held = null
     try { held = await memoryHold($, e) } catch (err) { held = null; await flush(sink, hookFailed('tool.call', err, 'memory-hold'), (p, b) => $.fs.write(p, b)) }
@@ -720,6 +996,16 @@ export const register = (on) => {
     const u = r?.usage ?? e.usage
     const main = e.agentId === undefined
     const report = main ? parseUsageSection(e.answer) : null
+    // 0.20.1: the end of a request (classic.Stop until 0.20.0, §5.4). What Stop sent Claude back with becomes one
+    // follow-up the workspace queues; where nothing can be queued (`claude -p`) it goes under the footer.
+    let followText = null
+    if (main && e.reason === 'answer' && !(await isOff($))) {
+      const answeringFollowUp = !!req.followQueued
+      req.followQueued = false
+      let text = null
+      try { text = await endOfRequest($, answeringFollowUp) } catch (err) { await flush(sink, hookFailed('turn.complete', err, 'end-of-request'), (p, b) => $.fs.write(p, b)) }
+      if (text) followText = await queueFollowUp($, text)
+    }
     if (main && req.pt.edited && activeLevel(pt.level) && e.reason === 'answer') {
       const present = hasClosingLine(e.answer)
       tracker.ponytail({ level: pt.level, closing: present })
@@ -754,26 +1040,9 @@ export const register = (on) => {
     let checks = null
     const line = checksLine(await checksFor($, await $.session.root().catch(() => null)))
     if (line && line !== checksShown) { checksShown = line; checks = line }
-    const text = [ev?.footer, checks].filter(Boolean).join('\n')
+    const text = [ev?.footer, checks, followText].filter(Boolean).join('\n')
     return text ? { ...r, text } : r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('turn.complete', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
-  on('skill.prompt', async ($, e, next) => {
-    await fault($, 'skill.prompt', 'before')
-    const r = await next(e)
-    await fault($, 'skill.prompt', 'after')
-    st.skills++
-    tracker.skillPrompt(e.skill)
-    if (e.agentId === undefined && e.skill && !req.skills.includes(e.skill)) req.skills.push(e.skill)
-    if (e.skill && !/(^|:)explain$/.test(e.skill)) ex.skills = [...ex.skills, e.skill].slice(-30)
-    const w = sink.record('skill.prompt', { skill: e.skill, pluginName: e.pluginName ?? null, source: e.source ?? null, agentId: e.agentId ?? null })
-    await flush(sink, w, (p, b) => $.fs.write(p, b))
-    $.ui.status(statusText())
-    if (e.pluginName === 'workspace-core' && /(^|:)explain$/.test(e.skill ?? '')) { try { return await explainPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'explain'), (p, b) => $.fs.write(p, b)); return r } }
-    if (e.pluginName === 'workspace-core' && /(^|:)ci$/.test(e.skill ?? '')) { try { return await ciPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'ci'), (p, b) => $.fs.write(p, b)); return r } }
-    if (e.pluginName === 'workspace-core' && /(^|:)topic$/.test(e.skill ?? '')) { try { return await topicPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'topic'), (p, b) => $.fs.write(p, b)); return r } }
-    return r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('skill.prompt', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
 
   on('tool.call', { tool: 'Skill' }, async ($, e, next) => {
     await fault($, 'tool.call:Skill', 'before')
@@ -787,6 +1056,21 @@ export const register = (on) => {
     tracker.skillCall(e.skill ?? null, outcome)
     const w = sink.record('tool.call', { tool: 'Skill', skill: e.skill ?? null, agentId: e.agentId ?? null, ...outcome })
     await flush(sink, w, (p, b) => $.fs.write(p, b))
+    // 0.20.1: a skill the model loaded is activated and loaded here (skill.prompt and classic.PostToolUse until 0.20.0).
+    if (e.skill && !outcome.denied) {
+      if (outcome.isError) {
+        tracker.skillFailed(e.skill)
+        await flush(sink, sink.record('skill.failed', { skill: e.skill, error: outcome.errorText ?? '' }), (p, b) => $.fs.write(p, b))
+      } else {
+        st.skills++
+        tracker.skillPrompt(e.skill)
+        tracker.skillLoaded(e.skill)
+        if (e.agentId === undefined && !req.skills.includes(e.skill)) req.skills.push(e.skill)
+        ex.skills = [...ex.skills, e.skill].slice(-30)
+        await flush(sink, sink.record('skill.loaded', { skill: e.skill, agentId: e.agentId ?? null }), (p, b) => $.fs.write(p, b))
+        $.ui.status(statusText())
+      }
+    }
     return r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('tool.call', next.error, `tool ${e.tool}`), (p, b) => $.fs.write(p, b)); return next(e) })
 
@@ -821,34 +1105,39 @@ export const register = (on) => {
     const r = await next(e)
     await fault($, 'tool.call:Bash', 'after')
     if (before && r?.deny === undefined) { try { await bashEdits($, e, root, before) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'bash-edits'), (p, b) => $.fs.write(p, b)) } }
-    if (typeof e.command !== 'string') return r
+    // 0.20.1: Ponytail's rule and the edit check for files this command changed (classic.PostToolUse until 0.20.0).
+    let out = r
+    if (r?.deny === undefined && !(await isOff($))) {
+      let add = []
+      try { add = await bashContext($, e) } catch (err) { await flush(sink, hookFailed('tool.call', err, 'bash-context'), (p, b) => $.fs.write(p, b)) }
+      if (add.length) out = { ...r, context: [...(r?.context ?? []), ...add] }
+    }
+    if (typeof e.command !== 'string') return out
     const exit = exitFrom(r)
-    if (exit === null) return r
+    if (exit === null) return out
     ex.commands = [...ex.commands, { cmd: e.command, exit, at: Date.now(), agent: e.agentId !== undefined }]
     if (ex.commands.length > 200) { const drop = ex.commands.length - 200; ex.commands = ex.commands.slice(drop); ex.since = Math.max(0, ex.since - drop) }
     if (exit === 0 && e.agentId === undefined && isCommit(e.command) && (await $.env.get('CW_EXPLAIN')) !== '0') tracker.explain({ commit: true })
-    return r
+    return out
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('tool.call', next.error, `tool ${e.tool}`), (p, b) => $.fs.write(p, b)); return next(e) })
 
-  on('session.append', async ($, e, next) => {
-    await fault($, 'session.append', 'before')
-    const r = await next(e)
-    await fault($, 'session.append', 'after')
-    if (e.door === 'hook-context' && e.origin?.kind === 'hook') {
-      const content = e.message?.content
-      const len = typeof content === 'string' ? content.length : JSON.stringify(content ?? '').length
-      const markers = markerCounts(content)
-      const level = markers.ponytail ? injectedLevel(content) : null
-      if (level && pt.level !== level) {
-        pt.level = level
-        await flush(sink, sink.record('ponytail', { action: 'level', level }), (p, b) => $.fs.write(p, b))
-      }
-      tracker.injection(markers)
-      const w = sink.record('injection', { hookEvent: e.origin.event ?? null, len, markers })
-      await flush(sink, w, (p, b) => $.fs.write(p, b))
-    }
-    return r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('session.append', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
+  // /topic, /explain, /ci (0.20.1): commands the workspace registers at session.start (§5.1). Each answers with one line
+  // for the person and, as context the model reads, the command's instructions and what the workspace loaded; then it
+  // starts the model on it. Skills with a skill.prompt hook until 0.20.0.
+  on('command.run', { command: 'topic' }, async ($, e) => {
+    await fault($, 'command.run:topic', 'before')
+    return runCommand($, e, 'topic')
+  }).catch(async ($, e, next) => { await flush(sink, hookFailed('command.run', next.error, `command ${e.command}`), (p, b) => $.fs.write(p, b)); return { text: `/${e.command} failed in workspace-core; see doctor's hook-errors.` } })
+
+  on('command.run', { command: 'explain' }, async ($, e) => {
+    await fault($, 'command.run:explain', 'before')
+    return runCommand($, e, 'explain')
+  }).catch(async ($, e, next) => { await flush(sink, hookFailed('command.run', next.error, `command ${e.command}`), (p, b) => $.fs.write(p, b)); return { text: `/${e.command} failed in workspace-core; see doctor's hook-errors.` } })
+
+  on('command.run', { command: 'ci' }, async ($, e) => {
+    await fault($, 'command.run:ci', 'before')
+    return runCommand($, e, 'ci')
+  }).catch(async ($, e, next) => { await flush(sink, hookFailed('command.run', next.error, `command ${e.command}`), (p, b) => $.fs.write(p, b)); return { text: `/${e.command} failed in workspace-core; see doctor's hook-errors.` } })
 
   on('state.set', async ($, e, next) => {
     await fault($, 'state.set', 'before')
@@ -865,180 +1154,4 @@ export const register = (on) => {
     return r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('state.set', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
 
-  // Phase 4 compaction restore: the contract rode on the request's prompt, which a compaction summary can
-  // drop. After a compaction of the main conversation, re-attach it (with what is already done) as SessionStart
-  // context, the engine's own channel for post-compaction context. Gate state is in memory and survives as is.
-  on('classic.SessionStart', async ($, e, next) => {
-    await fault($, 'classic.SessionStart', 'before')
-    const r = await next(e)
-    await fault($, 'classic.SessionStart', 'after')
-    if (await isOff($)) return r
-    if (!e.agent_id && ['clear', 'compact', 'startup'].includes(e?.source)) { ctx.tokens = 0; ctx.pending = null; ctx.noted = false }
-    // Skills loaded before a /clear or compaction are no longer known to be in context (footer: "loaded earlier").
-    if (!e.agent_id && ['clear', 'compact'].includes(e?.source)) {
-      tracker.contextReset()
-      await flush(sink, sink.record('context.reset', { source: e.source }), (p, b) => $.fs.write(p, b))
-    }
-    const add = []
-    // Plan execution method (lib/execution.mjs): stated on every main-conversation SessionStart, so it survives /clear and compaction.
-    const exec = executionNote({ disabled: (await $.env.get('CW_PLAN_EXECUTION')) === '0', agent: !!e.agent_id })
-    if (exec) add.push(exec)
-    // CLAUDE.md integration: is the workspace file imported here (CLAUDE.md or CLAUDE.local.md)? Then it already
-    // carries the md-memory rules and the Karpathy guidelines; record that (the guidelines have no skill event).
-    const root = !e.agent_id ? await $.session.root().catch(() => null) : null
-    let viaClaudeMd = false
-    if (root) {
-      viaClaudeMd = importsWorkspace(await readText($, `${root}/CLAUDE.md`)) || importsWorkspace(await readText($, `${root}/CLAUDE.local.md`))
-      const karpathy = viaClaudeMd && (await readText($, `${root}/${OWNED}`)).includes(KARPATHY_HEADING)
-      if (karpathy) tracker.injection({ claudeMd: 1 })
-      if (e?.source === 'startup' || e?.source === 'resume') await flush(sink, sink.record('claude-md', { imported: viaClaudeMd, karpathy }), (p, b) => $.fs.write(p, b))
-    }
-    // md-memory: the rules (unless CLAUDE.md has them) plus session.md, on every main-conversation start (so /clear and /compact reload it).
-    if (!e.agent_id && (await $.env.get('CW_MEMORY')) !== '0') {
-      mem.injected = new Map()
-      if (req.mem) req.mem.notes = null
-      const layout = root ? await layoutFor($, root) : null
-      const text = root ? sessionStartText(layout.session ? await readText($, `${root}/${layout.session}`) : '', { rules: !viaClaudeMd, layout }) : null
-      if (text) {
-        add.push(text)
-        await flush(sink, sink.record('memory', { action: 'session-start', source: e?.source ?? null, len: text.length }), (p, b) => $.fs.write(p, b))
-      }
-      // Home layout: /clear switches topics (a new conversation starts with none); after /compact the current topic's
-      // resume block and this conversation's records since it come back (the summary may have dropped them).
-      if (root && layout.topics) {
-        const st0 = await stateFor($, root)
-        if (st0 && e?.source === 'clear' && st0.topic) await saveState($, { ...st0, topic: null })
-        if (st0?.topic && e?.source === 'compact') {
-          const t = st0.topic
-          const rel = `${layout.topics}/${t}/${layout.resume}`
-          const block = resumeBlock(await readText($, `${root}/${rel}`))
-          const recs = recordsSince([st0], t, block?.asOf ?? null, 8)
-          const parts = [`[md-memory] Current topic: ${t}. Its resume block (${rel}), as it is on disk now:`, block ? block.text : '(no "## Resume here" block yet)']
-          if (recs.length) parts.push(`Changes recorded in this conversation${block?.asOf ? ` since ${block.asOf}` : ''} (newest first):\n${recs.map(recordLine).join('\n')}`)
-          const restore = parts.join('\n\n')
-          add.push(restore)
-          await flush(sink, sink.record('memory', { action: 'topic-restore', len: restore.length, records: recs.length }), (p, b) => $.fs.write(p, b))
-        }
-      }
-    }
-    if (e?.source === 'compact' && !e.agent_id && req.contracts && req.class) {
-      const text = restoreText(req.class, { invoked: req.skills, rootCauseStated: req.class === 'debug' && statesRootCause(req.text), ponytail: !!activeLevel(pt.level) && (await $.env.get('CW_PONYTAIL')) !== '0', reason: req.reason })
-      if (text) {
-        add.push(text)
-        await flush(sink, sink.record('compact.restore', { class: req.class, len: text.length, invoked: req.skills.length }), (p, b) => $.fs.write(p, b))
-      }
-    }
-    if (!add.length) return r
-    return { ...r, additionalContext: [...(r?.additionalContext ?? []), ...add] }
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.SessionStart', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
-  on('classic.PostToolUse', async ($, e, next) => {
-    await fault($, 'classic.PostToolUse', 'before')
-    let r = await next(e)
-    await fault($, 'classic.PostToolUse', 'after')
-    if (await isOff($)) return r
-    // Ponytail's core rule for a request with no code contract: once, after its first source edit in the main loop.
-    const level = activeLevel(pt.level)
-    // A source file changed through Bash counts too (set by bashEdits; delivered with this or the next tool result).
-    const sourceEdit = (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(e?.tool_name) && gatedFile(e.tool_input?.file_path ?? e.tool_input?.notebook_path)) || req.pt.bashEdit
-    if (level && !e?.agent_id && !req.pt.reminded && sourceEdit && (await $.env.get('CW_PONYTAIL')) !== '0') {
-      req.pt.reminded = true
-      tracker.ponytail({ reminded: 'edit', level })
-      await flush(sink, sink.record('ponytail', { action: 'remind', via: 'edit', level }), (p, b) => $.fs.write(p, b))
-      r = { ...r, additionalContext: [...(r?.additionalContext ?? []), reminderText(level)] }
-    }
-    // Edit check (opt-in): a failure is added next to the tool result (PostToolUse cannot undo the edit).
-    let fails = []
-    try { fails = await editCheck($, e) } catch (err) { fails = []; await flush(sink, hookFailed('classic.PostToolUse', err, 'edit-check'), (p, b) => $.fs.write(p, b)) }
-    if (fails.length) r = { ...r, additionalContext: [...(r?.additionalContext ?? []), ...fails] }
-    if (e?.tool_name === 'Skill') {
-      tracker.skillLoaded(e.tool_input?.skill ?? null)
-      await flush(sink, sink.record('skill.loaded', { skill: e.tool_input?.skill ?? null, agentId: e.agent_id ?? null }), (p, b) => $.fs.write(p, b))
-    }
-    // md-memory: inject the context.md / decisions.md sections whose paths match the touched file, once per session.
-    if (MEMORY_TOOLS.has(e?.tool_name) && (await $.env.get('CW_MEMORY')) !== '0') {
-      const root = await $.session.root().catch(() => null)
-      const rel = relPath(root, e.tool_input?.file_path ?? e.tool_input?.notebook_path)
-      const layout = rel ? await layoutFor($, root) : null
-      if (rel && !memoryKind(layout, rel)) {
-        const all = sectionsOf(await notesFor($, root, layout), layout)
-        const seen = seenBy(e.agent_id)
-        const hits = matchSections(all, rel, seen)
-        if (hits.length) {
-          for (const h of hits) seen.add(h.id)
-          await flush(sink, sink.record('memory', { action: 'inject', sections: hits.length, agentId: e.agent_id ?? null }), (p, b) => $.fs.write(p, b))
-          return { ...r, additionalContext: [...(r?.additionalContext ?? []), injectText(rel, hits)] }
-        }
-      }
-    }
-    return r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.PostToolUse', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
-  // md-memory: an automatic compaction never leaves session.md stale (mechanical snapshot, then trim).
-  on('classic.PreCompact', async ($, e, next) => {
-    await fault($, 'classic.PreCompact', 'before')
-    const r = await next(e)
-    await fault($, 'classic.PreCompact', 'after')
-    if (e?.trigger !== 'auto' || (await isOff($)) || (await $.env.get('CW_MEMORY')) === '0') return r
-    const root = await $.session.root().catch(() => null)
-    if (!root) return r
-    const git = async (argv) => { try { const x = await $.process.run(['git', ...argv], { cwd: root }); return x.exitCode === 0 ? x.stdout.trim() : '' } catch { return '' } }
-    const layout = await layoutFor($, root)
-    if (!layout.session) {
-      // No session.md (home layout): the snapshot is a record in this session's state file.
-      const st0 = await stateFor($, root)
-      if (!st0) return r
-      await saveState($, addRecord(st0, compactRecord({ at: stampOf(), topic: st0.topic, lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })))
-      await flush(sink, sink.record('memory', { action: 'snapshot', to: 'state' }), (p, b) => $.fs.write(p, b))
-      return r
-    }
-    const block = snapshotBlock({ stamp: stampOf(), trigger: e.trigger, lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })
-    const [max, chars] = await sessionCaps($)
-    await $.fs.write(`${root}/${layout.session}`, trimSession(appendBlock(await readText($, `${root}/${layout.session}`), block), max, chars))
-    await flush(sink, sink.record('memory', { action: 'snapshot' }), (p, b) => $.fs.write(p, b))
-    return r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.PreCompact', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
-  // Stop check first (opt-in; a failing check sends Claude back before anything else is asked).
-  // md-memory: keep session.md within its cap after every turn (oldest blocks dropped first).
-  on('classic.Stop', async ($, e, next) => {
-    await fault($, 'classic.Stop', 'before')
-    const r = await next(e)
-    await fault($, 'classic.Stop', 'after')
-    if (await isOff($)) return r
-    const root = await $.session.root().catch(() => null)
-    let failed = null
-    if (root) { try { failed = await stopCheck($, root) } catch (err) { failed = null; await flush(sink, hookFailed('classic.Stop', err, 'stop-check'), (p, b) => $.fs.write(p, b)) } }
-    if (failed) return { ...r, block: failed }
-    if ((await $.env.get('CW_MEMORY')) === '0') { const ask = await ponytailClose($, e).catch(async (err) => { await flush(sink, hookFailed('classic.Stop', err, 'ponytail-close'), (p, b) => $.fs.write(p, b)); return null }); return ask ? { ...r, block: ask } : r }
-    if (!root) return r
-    const layout = await layoutFor($, root)
-    let nudge = null
-    try { nudge = await memoryEnd($, e, root) } catch (err) { nudge = null; await flush(sink, hookFailed('classic.Stop', err, 'memory-end'), (p, b) => $.fs.write(p, b)) }
-    if (nudge) return { ...r, block: nudge }
-    let ask = null
-    try { ask = await ponytailClose($, e) } catch (err) { ask = null; await flush(sink, hookFailed('classic.Stop', err, 'ponytail-close'), (p, b) => $.fs.write(p, b)) }
-    if (layout.session) {
-      const p = `${root}/${layout.session}`
-      const text = await readText($, p)
-      const [max, chars] = await sessionCaps($)
-      const out = trimSession(text, max, chars)
-      if (text && out !== text) {
-        await $.fs.write(p, out)
-        await flush(sink, sink.record('memory', { action: 'trim' }), (p2, b) => $.fs.write(p2, b))
-      }
-    }
-    return ask ? { ...r, block: ask } : r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.Stop', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
-
-  on('classic.PostToolUseFailure', async ($, e, next) => {
-    await fault($, 'classic.PostToolUseFailure', 'before')
-    const r = await next(e)
-    await fault($, 'classic.PostToolUseFailure', 'after')
-    if (e?.tool_name === 'Skill') {
-      tracker.skillFailed(e.tool_input?.skill ?? null)
-      await flush(sink, sink.record('skill.failed', { skill: e.tool_input?.skill ?? null, error: short(e.error ?? '', 200) }), (p, b) => $.fs.write(p, b))
-    }
-    return r
-  }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.PostToolUseFailure', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
 }

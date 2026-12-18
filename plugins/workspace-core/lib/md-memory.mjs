@@ -3,7 +3,7 @@
 //   .memory/session.md    rolling log, loaded at every SessionStart (startup|resume|clear|compact)
 //   .memory/context.md    module facts  } "## " sections with <!-- paths: glob, glob -->, injected
 //   .memory/decisions.md  choices + why } once per session when Claude reads/edits a matching file
-// PreCompact (auto) appends a mechanical snapshot; Stop trims session.md to MAX_LINES (oldest blocks first).
+// An automatic compaction appends a mechanical snapshot (0.20.1: written when the compaction is seen); the end of a request trims session.md to MAX_LINES (oldest blocks first).
 // Pure functions only; register.mjs does the I/O. No network, no dependencies.
 
 export const MEMORY_DIR = '.memory'
@@ -116,14 +116,14 @@ export function sessionStartText(sessionText, { rules = true, layout = null } = 
   return [rules ? memoryRules(layout) : '', log].filter(Boolean).join('\n\n') || null
 }
 
-/** Mechanical PreCompact block (not written by Claude). */
+/** Mechanical block after an automatic compaction (not written by Claude). */
 export function snapshotBlock({ stamp, trigger = 'compact', lastCommit = '', porcelain = '' }) {
   // At most 10 files (0.19.1): two snapshots of ~37 lines each were pushing real work out of the 150-line log.
   const all = String(porcelain).split('\n').filter(Boolean)
   const changed = all.slice(0, 10).map((l) => `  - ${l.trim()}`)
   if (all.length > 10) changed.push(`  - … and ${all.length - 10} more`)
   return [`## ${stamp} · auto-snapshot (${trigger})`,
-    '- Written by the PreCompact hook, not by Claude: check the block above for intent and next step.',
+    '- Written by the workspace after an automatic compaction, not by Claude: check the block above for intent and next step.',
     lastCommit && `- Last commit: ${lastCommit}`, changed.length ? '- Uncommitted:' : '- Working tree clean', ...changed].filter(Boolean).join('\n')
 }
 

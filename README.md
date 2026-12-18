@@ -10,6 +10,8 @@ Session-to-session memory is **md-memory**, built into workspace-core: plain Mar
 
 Since 0.20.0 a folder that holds several lines of work can use the **home layout** (`install --layout home`): no `session.md`, memory per topic, a "Resume here" block per topic and **`/topic <t>`** to pick one up.
 
+Since 0.20.1 the workspace works the same under a **Team or Enterprise login** whose organization runs Claude Code's security plugin, which skips some hook events for user plugins: every feature now uses events that run on both a personal and a Team login (see *Organization accounts* below).
+
 On request, **`/explain`** writes a short explanation of a change, built from facts the workspace records itself and checked mechanically (0.12.0). Every subagent, including Superpowers' final reviewer, runs on at most **Opus 5.5 at high effort** (0.11.0).
 
 It also includes an optional, disabled-by-default model router.
@@ -42,12 +44,12 @@ It also includes an optional, disabled-by-default model router.
   - The files are yours to read, edit and commit.
 - **Home layout** (0.20.0, `install --layout home`): for a folder that holds several lines of work (topics) and the repos they touch, such as `~/work` with `topics/` and `projects/`.
   - **No `session.md`.** Each topic is a folder `topics/<t>/`. Its `STATUS.md` starts with a `## Resume here (as of YYYY-MM-DD)` block: Goal, Open question (word for word, with the options), Files (full paths), Verified, Not verified, Next, and a last line `/topic <t>`. Claude replaces it at each handoff. When a request changed a block, the Stop hook checks the date, the fields, the closing line and that every file exists, and sends Claude back once with what is missing.
-  - **`/topic <t>`** (you type it; `/continue` is a Claude Code built-in): the hook loads the block, the titles in the topic's `decisions.md` and the changes recorded since the block's date, from every session; the topic becomes the conversation's current topic. A part of a name is enough; with none, it lists the topics. After `/compact` the current topic's block comes back by itself; `/clear` starts with no topic.
+  - **`/topic <t>`** (a command the workspace registers; `/continue` is a Claude Code built-in): the workspace loads the block, the titles in the topic's `decisions.md` and the changes recorded since the block's date, from every session; the topic becomes the conversation's current topic. A part of a name is enough; with none, it lists the topics. After `/compact` the current topic's block comes back by itself; `/clear` starts with no topic.
   - **Memory per topic:** `topics/<t>/decisions.md` and `context.md`, same `## ` sections as `.memory/`. A section without a `paths:` line covers the topic's own folder; one tagged `projects/kingpin/**` loads when a kingpin file is touched.
   - **The workspace writes nothing into the folder.** The facts of each request that changed files (title, files, last check, sections added) go to a per-session state file next to the event log (`~/.local/state/claude-workspace/state/`, `CW_STATE_DIR`), where `/topic` and the compaction restore read them. Your own `LOG.md`/`NOW.md` conventions stay yours.
   - The layout lives in `.claude/workspace.json` under `memory`; any key can be changed (`topics`, `resume`, `context`, `decisions`). `--layout project` goes back to `.memory/`. Without the key nothing changes: every text the model sees in the project layout is the same as in 0.19.2.
 - **CI (`/ci`)** (0.18.0): you type it after a push, or before one. It checks the latest CI run of the current branch (or `/ci <run id>`, `/ci <PR number>`) with `gh`, reads the failed log, reproduces the failing step locally with the command from `.github/workflows/`, and fixes it. Nothing runs unless you type it.
-  - It is a debugging request: the debug contract (`superpowers:systematic-debugging`), Ponytail's rule when it is active, and the root-cause gate before the first source edit. A slash command skips the keyword classifier, so workspace-core starts the request when the skill loads.
+  - It is a debugging request: the debug contract (`superpowers:systematic-debugging`), Ponytail's rule when it is active, and the root-cause gate before the first source edit. A slash command skips the keyword classifier, so workspace-core starts the request when the command runs (0.20.1: a registered command, no longer a skill).
   - Fix the code, not the test or the workflow, unless that is what is wrong; never skip a test or add `continue-on-error`. A CI-environment problem (secret, runner, flaky test) is reported, not "fixed". When this machine lacks what the workflow installs, it says so and installs nothing.
   - It never commits or pushes unless you ask. No GitHub App, workflow file or secret is added. Needs the `gh` CLI for the run and its log; without it (or after GitHub drops logs, about 90 days) it reproduces from the workflow file.
   - Live check on log_daemon (C++, Haiku, $0.014 and $0.018): an unpushed commit that broke the formatter test was found, root-caused at `formatter.cpp:13` before the edit, fixed in one line and verified with the workflow's `ctest` command. Without the test packages it reported them missing and proved the bug with a small reproduction. Against a real failed run (a throwaway PR, since closed): `/ci 1` read the run's `--log-failed` output, reproduced the same 2 failures, fixed the line, 22/22 tests passed locally, and the pushed fix turned CI green ($0.012).
@@ -84,6 +86,17 @@ It also includes an optional, disabled-by-default model router.
   - **Deny rules** in `.claude/settings.json` from `policies/safety-denies.json`: the plain forms of `git push --force`/`-f`, `git reset --hard` and `git clean -f`, and `Read` of `.env` files (`.env`, `.env.local`, `.env.production`, …), `*.pem`, `id_rsa`-style keys, `~/.ssh/**` and `~/.aws/credentials`. Claude Code also applies the `Read` rules to `cat`/`head`/`tail`/`sed` in Bash. Templates such as `.env.example` stay readable. A deny rule wins over every allow rule, so a teammate cannot allow these locally. `--no-safety-denies` leaves them out; repair keeps the choice; `--safety-denies` puts them back.
   - **A Bash check** in workspace-core (`lib/safety.mjs`) that reads the command the way a shell splits it. It also catches `git -C . push -f`, `git push origin +main`, `--force-with-lease`, `sh -c '…'`, `$(cat .env)`, `< .env`, `grep`/`source`/`base64`/`curl -d @` on secret files, and `rm -rf` on `/`, `~`, `$HOME`, `.`, `..`, `*` or `.git`. Text in quotes and heredoc bodies is data, so a commit message may name these commands. Claude is told to ask you to run the command yourself (`! <command>`). It covers subagents too, and stays on under `CW_OFF=1`. `CW_SAFETY=0` turns it off.
   - **Not covered:** a script or program that opens `.env` or a key itself (`python app.py`, `npm run x`), and `grep -r` over a folder that contains `.env`. Only Claude Code's sandbox stops those. This guard is against mistakes, not a security boundary.
+
+### Organization accounts (0.20.1)
+Under a Team or Enterprise login, Claude Code may load the organization's security plugin (`cc-plugin-sec-default`), which runs outermost and skips user plugins' hooks on some events: `skill.prompt`, `prompt.compose`, `session.append`, `session.compact` and the `classic.*` events (SessionStart, PostToolUse, PreCompact, Stop). Up to 0.20.0 workspace-core used those, so on such a login `/topic` loaded nothing and the memory rules, the edit check and the stop check went quiet, with no error. A personal login was unaffected.
+
+0.20.1 moves every feature to events that run under both logins, so a project behaves the same on either:
+- `/topic`, `/explain` and `/ci` are **commands** the workspace registers (no longer skills). What a command loads goes to Claude as hidden context, and in an interactive session Claude starts on it at once; under `claude -p`, send a message after it.
+- What SessionStart attached (memory rules, `session.md`, the plan-execution note) now comes with the first prompt of a conversation; after a compaction, with the next prompt or tool result. A compaction is seen from the conversation itself (its summary), and an automatic one still gets its mechanical snapshot.
+- What the Stop hook sent Claude back for (a failing stop check, a resume-block defect, the decisions nudge, Ponytail's closing line) becomes one follow-up prompt the workspace queues; where none can be queued, it is printed under the footer.
+- The skill-listing trim is the only feature left on a skipped event; on such a login the listing is simply not trimmed (denied skills stay denied).
+
+The workspace does not work around the organization's plugin: it only uses events the organization allows. `claude --debug-file <f>` shows a skipped hook as `workspace-core: <event> bypassed by cc-plugin-sec-default`.
 
 ### Is Ponytail working?
 Check from evidence, not from Claude's word:
@@ -136,10 +149,10 @@ A user-level hook command containing `context-pressure` (e.g. `~/.claude/hooks/c
 ## Use
 ```bash
 # straight from GitHub (pinned release; no checkout needed)
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.1
 
 # a project already on an older version: move it to this one
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 repair --marketplace Bey3fendi/claude-workspace#v0.20.0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 repair --marketplace Bey3fendi/claude-workspace#v0.20.1
 
 # or from a checkout of this repo
 node /path/to/claude-workspace/cli/bin/claude-workspace.mjs install --yes      # in your project

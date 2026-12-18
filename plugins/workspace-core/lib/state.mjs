@@ -37,7 +37,7 @@ export function factsRecord({ at, topic, cls, title, files, check, added = {} })
   }
 }
 
-/** The PreCompact record (mechanical, like 0.19.2's session.md snapshot). */
+/** The automatic-compaction record (mechanical, like 0.19.2's session.md snapshot). */
 export function compactRecord({ at, topic, lastCommit, porcelain }) {
   const dirty = String(porcelain ?? '').split('\n').filter(Boolean)
   return { at, kind: 'compact', topic: topic ?? null, lastCommit: lastCommit || null, dirty: dirty.length, files: dirty.slice(0, 10).map((l) => l.trim()) }

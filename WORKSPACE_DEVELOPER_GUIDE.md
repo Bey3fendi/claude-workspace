@@ -1,6 +1,6 @@
 # claude-workspace: developer guide
 
-A practical playbook for using claude-workspace 0.20.0 in a new project (Section A), in an existing one (Section B), or in a home that holds several topics (Section D, new in 0.20.0). Everything here was run on WSL2 against 0.12.0 plus the fixes released as 0.19.2, with Claude Code 2.1.317 (see `WORKSPACE_TEST_REPORT.md`). Steps that were not run are marked **(not validated)**.
+A practical playbook for using claude-workspace 0.20.1 in a new project (Section A), in an existing one (Section B), or in a home that holds several topics (Section D, new in 0.20.0). Everything here was run on WSL2 against 0.12.0 plus the fixes released as 0.19.2, with Claude Code 2.1.317 (see `WORKSPACE_TEST_REPORT.md`). Steps that were not run are marked **(not validated)**.
 
 **What you get:** pinned Superpowers and Ponytail plugins, plus `workspace-core`. workspace-core adds:
 - workflow contracts and a root-cause gate;
@@ -29,7 +29,7 @@ It also adds a managed `CLAUDE.md` import that brings in the vendored Karpathy g
 ```bash
 mkdir my-app && cd my-app
 git init && git commit --allow-empty -m init      # install refuses to overwrite uncommitted files, so start clean
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.1
 ```
 
 Use the same tag in both places. `--marketplace` writes a GitHub source into `.claude/settings.json`, so teammates who clone the repo get the same pinned plugins. Without it, the file stores the absolute path of the CLI's checkout, which is fine only for a solo setup.
@@ -50,7 +50,7 @@ Use the same tag in both places. `--marketplace` writes a GitHub source into `.c
 
 ```bash
 git add -A && git commit -m "Add claude-workspace"
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 doctor     # exit 0 = healthy
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 doctor     # exit 0 = healthy
 ```
 
 ### A4. Daily workflow
@@ -81,13 +81,13 @@ Two more footer lines can appear. `workspace-core: 1 hook error (prompt.submit)`
 
 - Run your project's own test command as usual. Explain counts a test run only if it happened after the last edit, and it flags piped commands (`npm test | tail`), whose exit code belongs to the last stage.
 - Before a PR: `/explain HEAD`, then read `.explain/units/…`. A failed check shows in the footer, for example `explain u-0002: 6/8 checks (failed: coverage)`.
-- `npx -y github:Bey3fendi/claude-workspace#v0.20.0 usage` replays the engine evidence of the latest session.
+- `npx -y github:Bey3fendi/claude-workspace#v0.20.1 usage` replays the engine evidence of the latest session.
 
 ### A6. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `doctor` shows `x` or `!` | `npx -y github:Bey3fendi/claude-workspace#v0.20.0 repair` (restores memory files, allow rules, the owned file and the pins) |
+| `doctor` shows `x` or `!` | `npx -y github:Bey3fendi/claude-workspace#v0.20.1 repair` (restores memory files, allow rules, the owned file and the pins) |
 | install: "uncommitted changes in files the workspace would modify" | commit or stash them, or add `--allow-dirty` (your text is kept and backed up) |
 | install: "… is not valid JSON" | fix the JSON in `.claude/settings.json` or `settings.local.json` (nothing is written until it parses) |
 | install: "line N: …" about CLAUDE.md markers | repair or delete the half-written `claude-workspace (managed)` block |
@@ -128,7 +128,7 @@ Decide where the import goes:
 
 ```bash
 git switch -c add-claude-workspace       # optional: review the diff before merging
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.1
 git diff                                  # review
 ```
 
@@ -146,13 +146,13 @@ Verified guarantees:
 - **A memory plugin you already use** (claude-mem): doctor warns. The project switches it off so that two memory systems never run together. `remove-claude-mem` removes it for the user **(not validated: changes user-level state)**.
 - **Devcontainer:** add the feature to `.devcontainer/devcontainer.json`. The live test used the feature from a local folder; the GHCR copy was published but not exercised **(not validated)**:
   ```json
-  "features": { "ghcr.io/bey3fendi/claude-workspace/claude-workspace:0": { "marketplace": "Bey3fendi/claude-workspace#v0.20.0" } }
+  "features": { "ghcr.io/bey3fendi/claude-workspace/claude-workspace:0": { "marketplace": "Bey3fendi/claude-workspace#v0.20.1" } }
   ```
 
 ### B4. Validate the integration
 
 ```bash
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 doctor      # exit 0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 doctor      # exit 0
 claude -p "What is the next step in the project session log?"   # md-memory is loaded (once you have written a block)
 ```
 
@@ -193,7 +193,7 @@ Verified:
 
 ### C1. CLI options
 
-Use them with the CLI, e.g. `npx -y github:Bey3fendi/claude-workspace#v0.20.0 <command> [options]`, or `node <checkout>/cli/bin/claude-workspace.mjs <command> [options]`.
+Use them with the CLI, e.g. `npx -y github:Bey3fendi/claude-workspace#v0.20.1 <command> [options]`, or `node <checkout>/cli/bin/claude-workspace.mjs <command> [options]`.
 
 | Option | Used by | Effect | Tested |
 |---|---|---|---|
@@ -271,11 +271,11 @@ When `ANTHROPIC_BASE_URL` is set, `install` warns that a proxy may already route
 
 ### C4. Devcontainer feature options
 
-Set them in `.devcontainer/devcontainer.json` under the feature, e.g. `{ "marketplace": "Bey3fendi/claude-workspace#v0.20.0", "installOnCreate": true }`.
+Set them in `.devcontainer/devcontainer.json` under the feature, e.g. `{ "marketplace": "Bey3fendi/claude-workspace#v0.20.1", "installOnCreate": true }`.
 
 | Option | Default | Effect | Tested |
 |---|---|---|---|
-| `source` | `bundled` | where the CLI comes from: the copy packaged with the feature, or an npx spec such as `github:Bey3fendi/claude-workspace#v0.20.0` | live (default) |
+| `source` | `bundled` | where the CLI comes from: the copy packaged with the feature, or an npx spec such as `github:Bey3fendi/claude-workspace#v0.20.1` | live (default) |
 | `marketplace` | empty | the marketplace written to the project's `.claude/settings.json`; set it for a team repo (empty means a container-only path) | live (default) |
 | `installClaudeCode` | `true` | install Claude Code with the native installer when `claude` is not on PATH | live (default) |
 | `claudeCodeVersion` | `tested` | `tested` (the version in the lock), `latest`, or an exact version | live (default: 2.1.317) |
@@ -291,7 +291,7 @@ A home is one folder for a whole area of work: its topics, its notes and the rep
 
 ```bash
 cd ~/work && git status                     # clean
-npx -y github:Bey3fendi/claude-workspace#v0.20.0 install --yes --layout home --no-response-style --marketplace Bey3fendi/claude-workspace#v0.20.0
+npx -y github:Bey3fendi/claude-workspace#v0.20.1 install --yes --layout home --no-response-style --marketplace Bey3fendi/claude-workspace#v0.20.1
 ```
 
 - **Your `.claude/settings.json` is merged, never replaced.** Your deny rules keep their order, your hooks and `attribution` stay, and plugins you enabled from the same marketplace stay enabled.
@@ -315,14 +315,18 @@ topics/<topic>/context.md     durable facts ("## " sections)
 
 | You do | The workspace does |
 |---|---|
-| `/topic kingpin` (part of a name is enough; none lists the topics) | loads the topic's resume block, its decision titles and the changes recorded since the block's date (every session), and makes it the conversation's topic |
+| `/topic kingpin` (part of a name is enough; none lists the topics) | loads the topic's resume block, its decision titles and the changes recorded since the block's date (every session), and makes it the conversation's topic; you see one line, Claude reads the rest and starts on it (under `claude -p`: send a message) |
 | Edit a file under `topics/<t>/` with no topic set | that topic becomes the current one |
 | A request that changes files | a facts-only record (title, files, last check, sections added) goes to the session's state file in `~/.local/state/claude-workspace/state/`; nothing is written into the home |
-| Claude changes a resume block | the Stop hook checks the date, the six fields, the `/topic <t>` line and that every file exists; a gap sends Claude back once |
+| Claude changes a resume block | at the end of the answer the workspace checks the date, the six fields, the `/topic <t>` line and that every file exists; a gap sends Claude back once (a queued follow-up) |
 | Context over 300K | one note per conversation: write the handoff into the resume block, then COMPACT to continue the same topic, or CLEAR and type `/topic <other>` |
-| `/compact` | the current topic's block and this conversation's records come back |
+| `/compact` | the current topic's block and this conversation's records come back with the next prompt |
 | `/clear` | a new conversation with no topic: type `/topic <t>` |
 
-### D4. Doctor
+### D4. Two logins, one home (0.20.1)
+
+The same home works under a personal login and a Team or Enterprise one. A Team organization's security plugin skips user plugins' hooks on some events (`skill.prompt`, `session.append`, `classic.*`, …); since 0.20.1 workspace-core uses none of them for a feature, so `/topic`, the memory rules, the checks and the follow-ups behave the same on both. See README → *Organization accounts*. To keep two logins side by side, give the second one its own `CLAUDE_CONFIG_DIR` (for example `~/.claude-personal`); the project's `.claude/` and the workspace's state folder are shared, so a topic picked up under one login resumes under the other.
+
+### D5. Doctor
 
 `doctor` reports the topic count, topics whose `STATUS.md` has no resume block, an unused `.memory/session.md`, the topic allow rules, and a user-level `context-pressure` hook (it silences the built-in note).

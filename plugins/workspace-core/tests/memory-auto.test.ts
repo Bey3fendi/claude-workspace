@@ -1,6 +1,10 @@
 // Engine-level tests of the automatic memory (no model calls): the pre-edit hold, the end-of-request
 // session.md block and the decisions nudge. `claude plugin test plugins/workspace-core`.
+// 0.20.1: what classic.Stop did runs at turn.complete; what it sent Claude back with is a follow-up the workspace
+// queues ($.prompt.submit), and the turn answering it plays the part of Stop's stop_hook_active. What PostToolUse
+// attached rides on the tool result.
 import { expect, test } from 'claude-code/testing'
+import { base } from './kit'
 
 const ROOT = '/proj'
 const SESSION = `${ROOT}/.memory/session.md`
@@ -11,33 +15,38 @@ const DEC = '# Decisions\n\n## Clamp at zero\n<!-- paths: src/coupons.js -->\n- 
 
 let bashExit = 0
 let status = '' // what `git status --porcelain` prints
+let queued: string[] = [] // follow-ups the workspace queued (prompts with no composer origin)
 // CW_GATES=0: the root-cause gate would hold the edits of debug-worded requests (it has its own tests).
 function engine(on: any, files: Record<string, string>, env: Record<string, string> = {}) {
-  status = ''
+  status = ''; queued = []
+  base(on)
+  on('session.id', () => ({ value: 'sess-1' }))
+  on('ui.status', () => ({ value: undefined }))
+  on('turn.complete', () => ({ text: '' }))
   on('env.get', (_: any, e: any) => ({ value: { CW_PLAN_EXECUTION: '0', CW_GATES: '0', ...env }[e.name] }))
   on('session.root', () => ({ value: ROOT }))
   on('fs.read', (_: any, e: any) => { if (!(e.path in files)) throw new Error('ENOENT'); return { value: files[e.path] } })
   on('fs.write', (_: any, e: any) => { if (String(e.path).startsWith(ROOT)) files[e.path] = e.text; return { value: undefined } })
   on('process.run', (_: any, e: any) => ({ value: { exitCode: 0, stdout: e.argv.includes('status') ? status : '', stderr: '' } }))
-  on('prompt.submit', (_: any, e: any) => ({ text: e.text }))
-  on('skill.prompt', () => ({ text: 'skill body' }))
+  on('prompt.submit', (_: any, e: any) => { if (e.origin?.kind !== 'composer') queued.push(e.text); return { text: e.text, context: e.context } })
   on('tool.call', (_: any, e: any) => {
     if (e.tool === 'Bash') return bashExit ? { result: {}, isError: true, text: `Exit code ${bashExit}` } : { result: {}, text: 'ok' }
     if (e.tool === 'Write' || e.tool === 'Edit') files[e.file_path] = e.content ?? e.new_string ?? ''
     return { result: { ok: true }, text: 'ok' }
   })
-  on('classic.SessionStart', () => ({}))
-  on('classic.PostToolUse', () => ({}))
-  on('classic.Stop', () => ({}))
 }
 const ask = ($: any, text: string) => $.prompt.submit({ text, origin: { kind: 'composer' } })
 const write = ($: any, file_path: string, content = 'x', agentId?: string) => $.tool.call({ tool: 'Write', file_path, content, ...(agentId ? { agentId } : {}) } as any)
 const bash = ($: any, command: string, exit = 0) => { bashExit = exit; return $.tool.call({ tool: 'Bash', command } as any) }
+const start = ($: any) => $.session.start({ cwd: ROOT, surface: null, isInteractive: false })
+// The end of a request: what the workspace queued after this answer, or null. A turn.complete right after a queued
+// follow-up is the answer to it (Stop's stop_hook_active).
+const stop = async ($: any) => { const n = queued.length; await $.turn.complete({ turnId: 't', reason: 'answer', answer: 'done' } as any); return queued.length > n ? queued[queued.length - 1] : null }
 
 test('first edit of a file with unseen notes is held with the notes; the retry goes through', async ($, on) => {
   const files: Record<string, string> = { [DECISIONS]: DEC }
   engine(on, files)
-  await ($ as any).classic.SessionStart({ source: 'startup' })
+  await start($)
   await ask($, 'Change the coupon rounding in src/coupons.js')
   const held: any = await write($, `${ROOT}/src/coupons.js`)
   expect(String(held.deny)).toContain('## Clamp at zero')
@@ -52,10 +61,10 @@ test('first edit of a file with unseen notes is held with the notes; the retry g
 
 test('reading the file first delivers the notes, so the edit is not held; a subagent gets them again', async ($, on) => {
   engine(on, { [DECISIONS]: DEC })
-  await ($ as any).classic.SessionStart({ source: 'startup' })
+  await start($)
   await ask($, 'Change the coupon rounding')
-  const read: any = await ($ as any).classic.PostToolUse({ tool_name: 'Read', tool_input: { file_path: `${ROOT}/src/coupons.js` }, tool_response: {} })
-  expect(read.additionalContext.join('\n')).toContain('## Clamp at zero')
+  const read: any = await $.tool.call({ tool: 'Read', file_path: `${ROOT}/src/coupons.js` } as any)
+  expect(read.context.join('\n')).toContain('## Clamp at zero')
   expect(((await write($, `${ROOT}/src/coupons.js`)) as any).deny).toBeUndefined()
   expect(String(((await write($, `${ROOT}/src/coupons.js`, 'y', 'agent-1')) as any).deny)).toContain('## Clamp at zero')
 })
@@ -75,13 +84,13 @@ test('a request that changed files gets a facts-only session.md block, once, wit
   await write($, `${ROOT}/src/cart.js`)
   await write($, `${ROOT}/.explain/records/U1.json`, '{}')
   await bash($, 'npm test', 0)
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   const log = files[SESSION]
   expect(log).toContain('· debug: The total is wrong for negative amounts; token=[REDACTED] fix it')
   expect(log).toContain('- Files changed: src/cart.js\n')
   expect(log).toContain('- Last check after the last edit: `npm test` → exit 0')
   expect(log).not.toContain('abcdefgh123')
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(files[SESSION].split('Auto-logged').length).toBe(2)
 })
 
@@ -89,13 +98,13 @@ test('no block when nothing changed, or when Claude wrote its own block', async 
   const a: Record<string, string> = { [SESSION]: LOG }
   engine(on, a)
   await ask($, 'What does src/cart.js do with coupons?')
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(a[SESSION]).toBe(LOG)
 
   await ask($, 'Fix the crash in src/cart.js')
   await write($, `${ROOT}/src/cart.js`)
   await write($, SESSION, LOG + '\n## 2026-11-11 10:00 · my own block\n')
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(a[SESSION]).not.toContain('Auto-logged')
 })
 
@@ -104,7 +113,7 @@ test('CW_MEMORY_AUTOLOG=0 writes no block', async ($, on) => {
   engine(on, a, { CW_MEMORY_AUTOLOG: '0' })
   await ask($, 'Fix the crash in src/cart.js')
   await write($, `${ROOT}/src/cart.js`)
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(a[SESSION]).toBe(LOG)
 })
 
@@ -112,15 +121,13 @@ test('a designed feature with no recorded decision gets one nudge, then the bloc
   const files: Record<string, string> = { [SESSION]: LOG, [DECISIONS]: '# Decisions\n' }
   engine(on, files)
   await ask($, 'Implement a new todo app with due dates')
-  await ($ as any).skill.prompt({ skill: 'superpowers:brainstorming', text: 'skill body', frontmatter: {}, source: 'plugin', pluginName: 'superpowers' })
+  await $.tool.call({ tool: 'Skill', skill: 'superpowers:brainstorming' } as any)
   await bash($, 'npm test', 0)
   await write($, `${ROOT}/src/todo.js`)
-  const first: any = await ($ as any).classic.Stop({ stop_hook_active: false })
-  expect(String(first.block)).toContain('nothing was added to .memory/decisions.md')
+  expect(String(await stop($))).toContain('nothing was added to .memory/decisions.md')
   expect(files[SESSION]).toBe(LOG)
   await write($, DECISIONS, '# Decisions\n\n## Tasks in localStorage\n<!-- paths: src/todo.js -->\n- Decision: no server.\n')
-  const second: any = await ($ as any).classic.Stop({ stop_hook_active: true })
-  expect(second.block).toBeUndefined()
+  expect(await stop($)).toBeNull() // the answer to the follow-up: no second nudge
   expect(files[SESSION]).toContain('- Recorded: decisions.md "Tasks in localStorage"')
   expect(files[SESSION]).toContain('- Last check after the last edit: none run')
 })
@@ -129,14 +136,14 @@ test('no nudge for a feature without a design step', async ($, on) => {
   engine(on, { [SESSION]: LOG })
   await ask($, 'Add a dark mode toggle to the settings page')
   await write($, `${ROOT}/src/settings.js`)
-  expect(((await ($ as any).classic.Stop({ stop_hook_active: false })) as any).block).toBeUndefined()
+  expect(await stop($)).toBeNull()
 })
 
 test('an architecture request is nudged without a skill; CW_MEMORY_NUDGE=0 turns it off', async ($, on) => {
   engine(on, { [SESSION]: LOG })
   await ask($, 'Design a new app for invoices: how should we structure the services?')
   await write($, `${ROOT}/src/invoices.js`)
-  expect(String(((await ($ as any).classic.Stop({ stop_hook_active: false })) as any).block)).toContain('decisions.md')
+  expect(String(await stop($))).toContain('decisions.md')
 })
 
 test('CW_MEMORY_NUDGE=0: no nudge', async ($, on) => {
@@ -144,7 +151,7 @@ test('CW_MEMORY_NUDGE=0: no nudge', async ($, on) => {
   engine(on, files, { CW_MEMORY_NUDGE: '0' })
   await ask($, 'Design a new app for invoices: how should we structure the services?')
   await write($, `${ROOT}/src/invoices.js`)
-  expect(((await ($ as any).classic.Stop({ stop_hook_active: false })) as any).block).toBeUndefined()
+  expect(await stop($)).toBeNull()
 })
 
 // Live run 2026-11-11: Claude appended its own block with `cat >> .memory/session.md <<EOF ... node --test ... EOF`,
@@ -157,7 +164,7 @@ test('Bash work counts: git-only changes are listed, a Bash-written block suppre
   await write($, `${ROOT}/src/cart.js`)
   status = ' M src/old.js\n?? src/pricing/index.js\n?? .memory/notes.md\n'
   await bash($, "cat >> .memory/decisions.md <<'EOF'\n## X\nrun node --test\nEOF", 0)
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(files[SESSION]).toContain('- Files changed: src/cart.js, src/pricing/index.js\n')
   expect(files[SESSION]).toContain('- Last check after the last edit: none run')
   expect(files[SESSION]).not.toContain('src/old.js')
@@ -166,13 +173,12 @@ test('Bash work counts: git-only changes are listed, a Bash-written block suppre
   await write($, `${ROOT}/src/coupon.js`)
   files[SESSION] += '\n## 2026-11-11 10:00 · Claude wrote this with Bash\n'
   const before = files[SESSION]
-  await ($ as any).classic.Stop({ stop_hook_active: false })
+  await stop($)
   expect(files[SESSION]).toBe(before)
 })
 
 // 0.19.1: stale notes. A context.md section whose paths cover a file the request changed, left as it was, is asked about once.
 const CTX = '# Context\n\n## Mock API\n<!-- paths: src/mock/** -->\n- GET only; /logs/url.\n\n## Store\n<!-- paths: src/store/** -->\n- JSON file.\n'
-const stop = async ($: any) => ((await ($ as any).classic.Stop({ stop_hook_active: false })) as any)?.block ?? null
 
 test('a request that changes files a context.md section describes, without touching it, is asked once', async ($, on) => {
   const files: Record<string, string> = { [SESSION]: LOG, [CONTEXT]: CTX }
@@ -183,7 +189,7 @@ test('a request that changes files a context.md section describes, without touch
   expect(block).toContain('[md-memory] This request changed files that these .memory/context.md sections describe')
   expect(block).toContain('"Mock API" (src/mock/**)')
   expect(block).not.toContain('"Store"')
-  // the second Stop: no second ask; the facts-only block is written instead
+  // the answer to that follow-up: no second ask; the facts-only block is written instead
   expect(await stop($)).toBeNull()
   expect(files[SESSION]).toContain('Auto-logged by the workspace')
 })

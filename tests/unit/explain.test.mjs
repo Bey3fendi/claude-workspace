@@ -1,11 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROOT } from '../helpers.mjs'
 import { buildRecord, checkAfter, checkableEdit, citedPaths, exitFrom, isCommit, isVerification, newDecisions, nextUnitId, parseHunks, parseNumstat, parseTarget, recordText, validate, wordsFrom, EXPLAIN_ALLOWS } from '../../plugins/workspace-core/lib/explain.mjs'
 import { createTracker } from '../../plugins/workspace-core/lib/usage.mjs'
 import { ENTRIES } from '../../cli/lib/gitignore.mjs'
+import { COMMANDS, explainText } from '../../plugins/workspace-core/lib/commands.mjs'
 
 const NUMSTAT = '38\t4\tsrc/decide.js\n12\t0\ttests/decide.test.js\n-\t-\tlogo.png\n0\t0\tsrc/{old => new}/name.js\n'
 const DIFF = [
@@ -154,12 +155,15 @@ test('footer: explain lines are engine evidence', () => {
   assert.equal(t.finish('').footer, null)
 })
 
-test('install wiring: .explain/ ignored, writes allowed, skill run by the developer only', () => {
+// 0.20.1: /explain is a command the workspace registers (run by the developer only: the model cannot call a command),
+// no longer a skill with disable-model-invocation; its target reaches the instructions.
+test('install wiring: .explain/ ignored, writes allowed, command run by the developer only', () => {
   assert.ok(ENTRIES.includes('.explain/'))
   assert.deepEqual(EXPLAIN_ALLOWS, ['Edit(.explain/**)'])
-  const skill = readFileSync(join(ROOT, 'plugins', 'workspace-core', 'skills', 'explain', 'SKILL.md'), 'utf8')
-  assert.match(skill, /^disable-model-invocation: true$/m)
-  assert.match(skill, /^Target: \$ARGUMENTS$/m)
+  assert.equal(existsSync(join(ROOT, 'plugins', 'workspace-core', 'skills', 'explain')), false)
+  assert.ok(COMMANDS.explain?.description)
+  assert.match(explainText('HEAD~1'), /^Target: HEAD~1$/m)
+  assert.match(explainText(''), /^Target: \(none\)$/m)
 })
 
 test('piped commands: flagged, and named with a caveat as verification', () => {
