@@ -57,3 +57,14 @@ test('engine says no fill yet (fresh or just compacted): no note even if a stale
   await step($, 5000)
   await ask($, 'Next?'); expect(noted()).toBe(false)
 })
+
+test('the note comes once per conversation (0.20.0); /clear or /compact starts a new count', async ($, on) => {
+  engine(on)
+  await step($, 5000)
+  await ask($, 'Next?'); expect(noted()).toBe(true)
+  await step($, 6000)
+  await ask($, 'And then?'); expect(noted()).toBe(false)
+  await ($ as any).classic.SessionStart({ source: 'compact' })
+  await step($, 7000)
+  await ask($, 'After compaction, still big'); expect(noted()).toBe(true)
+})

@@ -57,14 +57,16 @@ export function splitGlobs(line) {
   return out
 }
 
-/** "## Title" blocks that carry `<!-- paths: … -->`. Blocks without it are never injected. */
-export function parseSections(text, file) {
+/** "## Title" blocks that carry `<!-- paths: … -->`. Blocks without it are never injected, unless the file has
+ *  default paths (0.20.0: a topic's own files in the home layout cover the topic's folder). */
+export function parseSections(text, file, defaultPaths = null) {
   const out = []
   for (const block of String(text ?? '').split(/^(?=## )/m)) {
     if (!block.startsWith('## ')) continue
     const m = block.match(/<!--\s*paths:\s*(.+?)\s*-->/)
-    if (!m) continue
-    out.push({ id: `${file}#${block.split('\n')[0].slice(3).trim()}`, globs: splitGlobs(m[1]).map(globToRegex), paths: m[1], body: block.trim() })
+    const paths = m ? m[1] : defaultPaths
+    if (!paths) continue
+    out.push({ id: `${file}#${block.split('\n')[0].slice(3).trim()}`, globs: splitGlobs(paths).map(globToRegex), paths, body: block.trim() })
   }
   return out
 }
@@ -89,12 +91,29 @@ export function injectText(rel, hits) {
   return `[md-memory] Notes that apply to ${rel}:\n\n` + hits.map((h) => `(${h.id.split('#')[0]})\n${h.body}`).join('\n\n')
 }
 
+/**
+ * The rules for a layout (0.20.0). The project layout keeps 0.19.2's text. The home layout has no session.md:
+ * state lives in each topic's resume block, notes in each topic's files. `layout` is lib/layout.mjs's object.
+ */
+export function memoryRules(layout) {
+  if (!layout || layout.layout === 'project') return MEMORY_RULES
+  const t = layout.topics
+  return [
+    `[md-memory] Memory here is per topic (memory layout: ${layout.layout}); there is no session.md.`,
+    `- Each topic is a folder ${t}/<topic>/. Its ${layout.resume} starts with a "## Resume here (as of YYYY-MM-DD)" block: Goal, Open question (word for word, with the options shown), Files (full paths, ";" between them), Verified, Not verified, Next, then a last line "/topic <topic>". Replace the block at each handoff; the workspace checks it at the end of a request that changed it.`,
+    '- The user picks a topic up with /topic <topic>: the workspace then loads its block, its decision titles and the changes recorded since.',
+    `- A durable fact goes in ${t}/<topic>/context.md; a decision and its reason in ${t}/<topic>/decisions.md. A "## " section there covers the topic's own folder; add \`<!-- paths: glob, glob -->\` (paths from the project root) to make it load for other files too, such as a repo the topic changes.`,
+    '- Do not read context.md or decisions.md in full; the relevant sections are injected when you read a matching file, or returned instead of applying your first edit to it.',
+    '- The workspace records the files each request changed in its own local state, outside this folder. It writes no file here.',
+  ].join('\n')
+}
+
 /** SessionStart context: the rules, plus session.md when it has content. */
-export function sessionStartText(sessionText, { rules = true } = {}) {
+export function sessionStartText(sessionText, { rules = true, layout = null } = {}) {
   // rules = false: the project's CLAUDE.md imports the workspace file, which carries the same rules
   const s = String(sessionText ?? '').trim()
   const log = s ? `[md-memory] Project session log (.memory/session.md), below; the newest block is last.\n\n${s}` : ''
-  return [rules ? MEMORY_RULES : '', log].filter(Boolean).join('\n\n') || null
+  return [rules ? memoryRules(layout) : '', log].filter(Boolean).join('\n\n') || null
 }
 
 /** Mechanical PreCompact block (not written by Claude). */
@@ -229,15 +248,20 @@ export function autoBlock({ stamp, cls, title, files, check, added = {} }) {
  * Stale notes (0.19.1): context.md sections whose paths cover a file this request changed, and whose text is the same as at
  * the request's start. In AgentBridge such notes kept saying "the receiver gets 400 today" after the fix shipped.
  */
-export function staleSections(before, after, files) {
-  const prev = new Map(parseSections(before, 'context.md').map((s) => [s.id, s.body]))
-  return parseSections(after, 'context.md').filter((s) => prev.get(s.id) === s.body && files.some((f) => s.globs.some((g) => g.test(f))))
+export function staleSections(before, after, files, label = 'context.md', defaultPaths = null) {
+  const prev = new Map(parseSections(before, label, defaultPaths).map((s) => [s.id, s.body]))
+  return parseSections(after, label, defaultPaths).filter((s) => prev.get(s.id) === s.body && files.some((f) => s.globs.some((g) => g.test(f))))
 }
-export function staleText(sections) {
-  const list = sections.slice(0, 6).map((s) => `"${s.id.split('#')[1]}" (${s.paths})`).join(', ') + (sections.length > 6 ? ` and ${sections.length - 6} more` : '')
-  return `[md-memory] This request changed files that these .memory/context.md sections describe, and they were not updated: ${list}. ` +
+// Where a decision goes, in model-facing text: .memory/decisions.md (project), the current topic's file, or "the topic's".
+const decisionsTarget = (layout, file) => (!layout || layout.layout === 'project' ? '.memory/decisions.md' : file ?? 'the decisions.md of the topic this work belongs to')
+
+/** `opts.layout`/`opts.decisions` (0.20.0): the layout and the current topic's decisions file; without them, 0.19.2's text. */
+export function staleText(sections, opts = {}) {
+  const home = opts.layout && opts.layout.layout !== 'project'
+  const list = sections.slice(0, 6).map((s) => (home ? `"${s.id.split('#')[1]}" (${s.id.split('#')[0]}; ${s.paths})` : `"${s.id.split('#')[1]}" (${s.paths})`)).join(', ') + (sections.length > 6 ? ` and ${sections.length - 6} more` : '')
+  return `[md-memory] This request changed files that these ${home ? 'context' : '.memory/context.md'} sections describe, and they were not updated: ${list}. ` +
     'Before you finish, read each one. Where a fact is now wrong (a route, a field, a status, a date), fix it in place and keep its paths line. ' +
-    'Add any decision from this request that a later session must not undo to .memory/decisions.md (a "## " title, a <!-- paths: … --> line, then Decision / Why / Rejected). ' +
+    `Add any decision from this request that a later session must not undo to ${decisionsTarget(opts.layout, opts.decisions)} (a "## " title, a <!-- paths: … --> line, then Decision / Why / Rejected). ` +
     'If every note is still right and nothing was decided, say so in one line. Then finish your reply as before.'
 }
 
@@ -250,6 +274,17 @@ export const NUDGE_TEXT = '[md-memory] This request changed code after a design 
   'or .memory/context.md. Before you finish: add each decision a later session must not undo to decisions.md (a "## " title, ' +
   'a <!-- paths: glob, glob --> line naming the files it governs, then Decision / Why / Rejected), and any durable fact about a ' +
   'module to context.md the same way. If nothing here needs recording, say so in one line. Then finish your reply as before.'
+
+/** The nudge for a layout (0.20.0): `files` = the current topic's { decisions, context } files, when known. */
+export function nudgeText(layout, files = {}) {
+  if (!layout || layout.layout === 'project') return NUDGE_TEXT
+  const d = files.decisions ?? 'the decisions.md of the topic this work belongs to'
+  const c = files.context ?? 'that topic\'s context.md'
+  return '[md-memory] This request changed code after a design step, but no decision or fact was recorded. ' +
+    `Before you finish: add each decision a later session must not undo to ${d} (a "## " title, a <!-- paths: glob, glob --> line ` +
+    'naming the files it governs when they are outside the topic\'s folder, then Decision / Why / Rejected), and any durable fact to ' +
+    `${c} the same way. If nothing here needs recording, say so in one line. Then finish your reply as before.`
+}
 
 /** `git status --porcelain -uall` → Map(path → status line); renames are keyed by the new path. */
 export function porcelainMap(text) {

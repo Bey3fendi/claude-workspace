@@ -19,7 +19,10 @@ import { capRequest } from '../lib/subagent-cap.mjs'
 import { checkCommand, safetyText } from '../lib/safety.mjs'
 import { EXPLAIN_DIR, UNIT_RE, buildRecord, checkAfter, checkableEdit, citedPaths, exitFrom, feedbackText, isCommit, isVerification, newDecisions, nextUnitId, parseHunks, parseNumstat, parseTarget, recordText, validate, wordsFrom } from '../lib/explain.mjs'
 import { OWNED, KARPATHY_HEADING, importsWorkspace } from '../lib/claude-md.mjs'
-import { FILES, NUDGE_TEXT, appendBlock, staleSections, staleText, autoBlock, changedFiles, checkLine, headingsOf, injectText, matchSections, porcelainMap, preEditText, requestTitle, shouldNudge, maxLinesFrom, maxCharsFrom, parseSections, relPath, sessionStartText, snapshotBlock, stampOf, trimSession } from '../lib/md-memory.mjs'
+import { appendBlock, staleSections, staleText, autoBlock, changedFiles, checkLine, headingsOf, injectText, matchSections, nudgeText, porcelainMap, preEditText, requestTitle, shouldNudge, maxLinesFrom, maxCharsFrom, parseSections, relPath, sessionStartText, snapshotBlock, stampOf, trimSession } from '../lib/md-memory.mjs'
+import { defaultPathsFor, expandGlob, isResumeFile, labelOf, layoutOf, memoryKind, topicFile, topicOf } from '../lib/layout.mjs'
+import { MAX_FILES, addRecord, compactRecord, emptyState, factsRecord, parseState, recent, recordLine, recordsSince, stateDir, stateText } from '../lib/state.mjs'
+import { defectText, filesOf, matchTopic, resumeBlock, resumeDefects } from '../lib/resume.mjs'
 import { changedPaths, mayWrite, snapshotMap } from '../lib/bash-edits.mjs'
 
 const sink = createSink()
@@ -28,7 +31,7 @@ const st = { model: null, effort: null, skills: 0, requests: 0 }
 // Phase 4: per-request state for the root-cause gate. Reset on each human prompt; text is the
 // model's visible main-loop text in this request (kept in memory only, never written to disk).
 // Context pressure: the main loop's latest request size (tokens), and a note pending for the footer.
-let ctx = { tokens: 0, pending: null }
+let ctx = { tokens: 0, pending: null, noted: false } // noted: the note was given in this conversation (0.20.0: once only)
 // md-memory: context/decisions section ids each agent has seen this session ('main' or the subagent's id;
 // reset at every SessionStart). A subagent starts without the main loop's context, so it gets the notes again.
 let mem = { injected: new Map() }
@@ -44,7 +47,7 @@ const SOURCE_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']
 // commands start, the memory headings at its start, and whether it was logged / nudged already.
 // Ponytail per request: reminded (the core rule was attached), edited (a source-code file was changed), closeAsked.
 const freshPt = () => ({ reminded: false, edited: false, closeAsked: false })
-const freshMem = (o = {}) => ({ edited: [], wrote: { session: false, decisions: false, context: false }, cmdStart: ex.commands.length, heads: { decisions: [], context: [] }, contextAt: null, staleAsked: false, sessionAt: null, gitAt: null, title: '', logged: false, nudged: false, ...o })
+const freshMem = (o = {}) => ({ edited: [], wrote: { session: false, decisions: false, context: false }, cmdStart: ex.commands.length, heads: { decisions: [], context: [] }, contextAt: null, staleAsked: false, resumeAsked: false, sessionAt: null, gitAt: null, title: '', logged: false, nudged: false, notes: null, ...o })
 let req = { class: null, reason: null, text: '', last: '', denies: 0, released: false, gates: true, contracts: true, skills: [], mem: freshMem(), pt: freshPt() }
 // Ponytail (lib/ponytail.mjs): its level as last announced in its own injected text, or set by the user's
 // /ponytail <level> or "stop ponytail". null = not seen this session (not installed, or not injected yet).
@@ -97,6 +100,61 @@ async function ponytailClose($, e) {
 async function sessionCaps($) {
   return [maxLinesFrom((await $.env.get('CW_MEMORY_MAX_LINES')) ?? (await $.env.get('MD_MEMORY_MAX_LINES'))), maxCharsFrom(await $.env.get('CW_MEMORY_MAX_CHARS'))]
 }
+// Memory layout (lib/layout.mjs, 0.20.0): from .claude/workspace.json, read once per project root and process.
+let LAYOUT = { root: undefined, layout: null }
+async function layoutFor($, root) {
+  if (LAYOUT.root !== root || !LAYOUT.layout) LAYOUT = { root, layout: layoutOf(root ? await readText($, `${root}/.claude/workspace.json`) : '') }
+  return LAYOUT.layout
+}
+// The context/decisions files of the layout, with their text: [{ rel, label, text }] per kind. Globs are expanded with
+// $.fs.list (the project layout has none, so it reads the same two files as 0.19.2).
+async function readNotes($, root, layout) {
+  const out = { context: [], decisions: [] }
+  for (const k of ['context', 'decisions']) {
+    for (const g of layout[k]) {
+      const rels = /[*?{]/.test(g) ? await expandGlob(g, (d) => $.fs.list(d), root) : [g]
+      for (const rel of rels) if (!out[k].some((f) => f.rel === rel)) out[k].push({ rel, label: labelOf(layout, rel), text: await readText($, `${root}/${rel}`) })
+    }
+  }
+  return out
+}
+// Cached per request; a write to a memory file drops the cache (memoryTrack, bashEdits).
+async function notesFor($, root, layout) {
+  req.mem.notes ??= await readNotes($, root, layout)
+  return req.mem.notes
+}
+const sectionsOf = (notes, layout) => ['context', 'decisions'].flatMap((k) => notes[k].flatMap((f) => parseSections(f.text, f.label, defaultPathsFor(layout, f.rel))))
+const headsOf = (files) => files.flatMap((f) => headingsOf(f.text).map((h) => `${f.rel}\u0000${h}`))
+const newHeads = (before, files) => headsOf(files).filter((h) => !before.includes(h)).map((h) => h.split('\u0000')[1])
+
+// Per-session state (lib/state.mjs, home layout): current topic and facts records, one file per session id.
+let hs = { sid: null, dir: null, state: emptyState() }
+async function stateFor($, root) {
+  let sid = null
+  try { sid = await $.session.id() } catch { sid = null }
+  if (!sid || !root) return null
+  if (hs.sid === sid && hs.dir) return hs.state
+  const dir = stateDir({ home: await $.env.get('HOME'), xdg: await $.env.get('XDG_STATE_HOME'), override: await $.env.get('CW_STATE_DIR'), root })
+  hs = { sid, dir, state: parseState(await readText($, `${dir}/${sid}.json`), root) }
+  return hs.state
+}
+async function saveState($, s) {
+  hs.state = s
+  if (hs.dir && hs.sid) await $.fs.write(`${hs.dir}/${hs.sid}.json`, stateText(s))
+}
+// Home layout: the first edit under topics/<t>/ sets the conversation's topic when none is set yet.
+async function inferTopic($, root, layout, rel) {
+  if (!layout.topics || !rel) return
+  const t = topicOf(layout, rel)
+  if (!t) return
+  const s = await stateFor($, root)
+  if (!s || s.topic) return
+  await saveState($, { ...s, topic: t })
+  await flush(sink, sink.record('memory', { action: 'topic', via: 'edit' }), (p, b) => $.fs.write(p, b))
+}
+// A path relative to the root, .memory/ included (relPath leaves it out): which memory file a write touched.
+const rootRel = (root, path) => { const r = String(root ?? '').replace(/\/+$/, ''); const f = String(path ?? '').replace(/\\/g, '/'); return r && f.startsWith(r + '/') ? f.slice(r.length + 1) : f.startsWith('/') ? null : f.replace(/^\.\//, '') }
+
 const statusText = () =>
   `cw ${st.model ? st.model.replace(/^claude-/, '') : '?'}${st.effort ? `/${st.effort}` : ''} · skills ${st.skills} · req ${st.requests}`
 
@@ -122,6 +180,61 @@ async function ciPrompt($, e, r) {
   }
   await flush(sink, sink.record('classify', { class: 'debug', reason: 'ci', contract: contracts }), (p, b) => $.fs.write(p, b))
   return add.length ? { ...r, text: `${r.text}\n\n${add.join('\n\n')}` } : r
+}
+
+// /topic <t> (skills/topic, 0.20.0): load a topic of the home layout by code: its resume block, its decision titles and
+// the facts recorded since the block was written (from every session's state file), and make it the current topic.
+// (Called from the skill.prompt hook.)
+async function topicPrompt($, e, r) {
+  if (typeof r?.text !== 'string' || e.agentId !== undefined || (await isOff($))) return r
+  const say = (t) => ({ ...r, text: `${r.text}\n\n${t}` })
+  if ((await $.env.get('CW_MEMORY')) === '0') return say('[workspace: topic] Memory is turned off (CW_MEMORY=0), so nothing was loaded. Tell the developer in one line.')
+  const root = await $.session.root().catch(() => null)
+  const layout = root ? await layoutFor($, root) : null
+  if (!layout?.topics) return say('[workspace: topic] This project has no topics: its memory layout (.claude/workspace.json) has none, so there is nothing to load. Tell the developer in one line.')
+  const arg = (r.text.match(/^Topic:[ \t]*(.*)$/m)?.[1] ?? '').trim()
+  let entries = []
+  try { entries = await $.fs.list(`${root}/${layout.topics}`) } catch { entries = [] }
+  const topics = entries.filter((x) => x?.kind !== 'file' && x?.name && !x.name.startsWith('.')).map((x) => x.name).sort()
+  const listing = async (names) => {
+    const lines = []
+    for (const t of names) {
+      const b = resumeBlock(await readText($, `${root}/${layout.topics}/${t}/${layout.resume}`))
+      lines.push(`- ${t}${b ? ` (resume block as of ${b.asOf ?? 'no date'})` : ' (no resume block)'}`)
+    }
+    return lines.join('\n')
+  }
+  const hits = arg ? matchTopic(arg, topics) : []
+  if (hits.length !== 1) {
+    await flush(sink, sink.record('memory', { action: 'topic', found: false, matches: hits.length }), (p, b) => $.fs.write(p, b))
+    if (!topics.length) return say(`[workspace: topic] There are no topic folders in ${layout.topics}/ yet. Tell the developer in one line.`)
+    const why = !arg ? 'No topic was named.' : hits.length ? `"${arg}" matches more than one topic.` : `No topic matches "${arg}".`
+    return say(`[workspace: topic] ${why} Nothing was loaded. Topics:\n${await listing(hits.length ? hits : topics)}`)
+  }
+  const t = hits[0]
+  const rel = `${layout.topics}/${t}/${layout.resume}`
+  const status = await readText($, `${root}/${rel}`)
+  const block = resumeBlock(status)
+  const decRel = topicFile(layout, 'decisions', t)
+  const heads = decRel ? headingsOf(await readText($, `${root}/${decRel}`)).slice(-30) : []
+  // Records of this topic from every session of this project, newer than the block (state files of the last 30 days).
+  const st0 = await stateFor($, root)
+  const states = []
+  if (hs.dir) {
+    let files = []
+    try { files = (await $.fs.list(hs.dir)).filter((x) => x?.kind === 'file' && /\.json$/.test(x.name) && recent(x)) } catch { files = [] }
+    files.sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))
+    for (const f of files.slice(0, MAX_FILES)) if (f.name !== `${hs.sid}.json`) states.push(parseState(await readText($, `${hs.dir}/${f.name}`)))
+  }
+  if (st0) states.push(st0)
+  const recs = recordsSince(states, t, block?.asOf ?? null, 5)
+  if (st0) await saveState($, { ...st0, topic: t })
+  await flush(sink, sink.record('memory', { action: 'topic', found: true, block: !!block, decisions: heads.length, records: recs.length }), (p, b) => $.fs.write(p, b))
+  const parts = [`[workspace: topic ${t}] Loaded by the workspace; "${t}" is now this conversation's topic.`]
+  parts.push(block ? `Resume block (${rel}):\n\n${block.text}` : `${rel} has no "## Resume here" block. Its first lines:\n\n${status.split('\n').slice(0, 60).join('\n').trim() || '(empty or missing)'}`)
+  parts.push(heads.length ? `Decision titles in ${decRel} (read a section only when it matters to the next step):\n${heads.map((h) => `- ${h}`).join('\n')}` : `No decisions recorded${decRel ? ` in ${decRel}` : ''}.`)
+  parts.push(recs.length ? `Changes recorded since ${block?.asOf ?? 'the start'} (newest first; facts only, written by the workspace):\n${recs.map(recordLine).join('\n')}` : 'No changes recorded since the block was written.')
+  return say(parts.join('\n\n'))
 }
 
 // (Called from the skill.prompt hook: one unmatched hook per event.)
@@ -194,10 +307,10 @@ async function memoryHold($, e) {
   const root = await $.session.root().catch(() => null)
   const rel = relPath(root, e.file_path ?? e.notebook_path)
   if (!rel) return null
-  const all = [
-    ...parseSections(await readText($, `${root}/${FILES.context}`), 'context.md'),
-    ...parseSections(await readText($, `${root}/${FILES.decisions}`), 'decisions.md'),
-  ]
+  const layout = await layoutFor($, root)
+  // A memory file or a topic's resume file never holds an edit (its notes still arrive when it is read).
+  if (memoryKind(layout, rel) || isResumeFile(layout, rel)) return null
+  const all = sectionsOf(await notesFor($, root, layout), layout)
   const seen = seenBy(e.agentId)
   const hits = matchSections(all, rel, seen)
   if (!hits.length) return null
@@ -228,8 +341,11 @@ async function bashEdits($, e, root, before) {
   if (!after) return
   const files = changedPaths(before, after)
   if (!files.length) return
+  const layout = await layoutFor($, root)
   for (const rel of files) {
     const f = `${root}/${rel}`
+    if (memoryKind(layout, rel)) req.mem.notes = null
+    if (e.agentId === undefined) await inferTopic($, root, layout, rel)
     if (e.agentId === undefined && gatedFile(f)) { req.pt.edited = true; req.pt.bashEdit = true }
     if (checkableEdit(f)) req.codeEditAt = Date.now()
     if (!req.mem.edited.includes(rel)) req.mem.edited.push(rel)
@@ -296,10 +412,15 @@ async function editCheck($, e) {
 async function memoryTrack($, e, r) {
   if (!SOURCE_EDIT_TOOLS.has(e.tool) || r?.deny !== undefined || r?.isError === true) return
   const path = String(e.file_path ?? e.notebook_path ?? '').replace(/\\/g, '/')
-  for (const k of ['session', 'decisions', 'context']) if (path.endsWith(`/${FILES[k]}`) || path === FILES[k]) req.mem.wrote[k] = true
   const root = await $.session.root().catch(() => null)
+  const layout = await layoutFor($, root)
+  const any = rootRel(root, path)
+  if (layout.session && (path.endsWith(`/${layout.session}`) || path === layout.session)) req.mem.wrote.session = true
+  const kind = memoryKind(layout, any)
+  if (kind) { req.mem.wrote[kind] = true; req.mem.notes = null }
   const rel = relPath(root, path)
   if (rel && !/^\.(explain|claude)\//.test(rel) && !req.mem.edited.includes(rel)) req.mem.edited.push(rel)
+  if (e.agentId === undefined) await inferTopic($, root, layout, rel)
 }
 
 // Automatic memory at the end of a request (classic.Stop): first, once, the decisions nudge for a designed change
@@ -310,33 +431,64 @@ async function memoryEnd($, e, root) {
   if (m.logged) return null
   const files = m.gitAt === null ? m.edited : changedFiles(m.edited, m.gitAt, await gitStatus($, root))
   if (!files.length) return null
-  const wroteSession = m.wrote.session || (m.sessionAt !== null && (await readText($, `${root}/${FILES.session}`)) !== m.sessionAt)
-  const added = {
-    decisions: headingsOf(await readText($, `${root}/${FILES.decisions}`)).filter((h) => !m.heads.decisions.includes(h)),
-    context: headingsOf(await readText($, `${root}/${FILES.context}`)).filter((h) => !m.heads.context.includes(h)),
-  }
+  const layout = await layoutFor($, root)
+  const wroteSession = !!layout.session && (m.wrote.session || (m.sessionAt !== null && (await readText($, `${root}/${layout.session}`)) !== m.sessionAt))
+  const now = await readNotes($, root, layout)
+  const added = { decisions: newHeads(m.heads.decisions, now.decisions), context: newHeads(m.heads.context, now.context) }
   const designed = req.skills.some((s) => /(^|:)(brainstorming|writing-plans)$/.test(s))
   const recorded = m.wrote.decisions || m.wrote.context || added.decisions.length > 0 || added.context.length > 0
+  const state = layout.topics ? await stateFor($, root) : null
+  const topic = state?.topic ?? null
+  // Home layout: a resume block this request changed is checked (date, fields, closing line, paths). One ask per request,
+  // before the nudge and the stale-notes ask (a fresh session resumes from the block alone).
+  if (layout.topics && !m.resumeAsked) {
+    for (const rel of files.filter((f) => isResumeFile(layout, f))) {
+      const block = resumeBlock(await readText($, `${root}/${rel}`))
+      if (!block) continue
+      const missing = []
+      const home = await $.env.get('HOME')
+      for (const f of filesOf(block).slice(0, 20)) {
+        const abs = f.startsWith('/') ? f : f.startsWith('~/') && home ? `${home}/${f.slice(2)}` : `${root}/${f}`
+        let there = false
+        try { there = await $.fs.exists(abs) } catch { there = false }
+        if (!there) missing.push(f)
+      }
+      const defects = resumeDefects(block, topicOf(layout, rel), missing)
+      if (!defects.length) continue
+      m.resumeAsked = true
+      await flush(sink, sink.record('memory', { action: 'resume-ask', defects: defects.length }), (p, b) => $.fs.write(p, b))
+      return defectText(rel, defects)
+    }
+  }
+  const own = { decisions: topicFile(layout, 'decisions', topic), context: topicFile(layout, 'context', topic) }
   if (!e?.stop_hook_active && (await $.env.get('CW_MEMORY_NUDGE')) !== '0' && shouldNudge({ cls: req.class, edited: true, designed, recorded, nudged: m.nudged })) {
     m.nudged = true
     await flush(sink, sink.record('memory', { action: 'nudge', class: req.class }), (p, b) => $.fs.write(p, b))
-    return NUDGE_TEXT
+    return nudgeText(layout, own)
   }
   // Stale notes: once per request, not after the design nudge (that one already asked for the notes). CW_MEMORY_STALE=0 turns it off.
   if (!m.nudged && !m.staleAsked && m.contextAt !== null && (await $.env.get('CW_MEMORY_STALE')) !== '0') {
-    const stale = staleSections(m.contextAt, await readText($, `${root}/${FILES.context}`), files)
+    const stale = now.context.flatMap((f) => staleSections(m.contextAt.find((x) => x.rel === f.rel)?.text ?? '', f.text, files, f.label, defaultPathsFor(layout, f.rel)))
     if (stale.length) {
       m.staleAsked = true
       await flush(sink, sink.record('memory', { action: 'stale-ask', sections: stale.length }), (p, b) => $.fs.write(p, b))
-      return staleText(stale)
+      return staleText(stale, { layout, decisions: own.decisions })
     }
   }
   m.logged = true
   if (wroteSession || (await $.env.get('CW_MEMORY_AUTOLOG')) === '0') return null
   const lastEdit = ex.lastEditAt
   const check = [...ex.commands.slice(m.cmdStart)].reverse().find((c) => isVerification(checkLine(c.cmd)) && !/\.memory\//.test(checkLine(c.cmd)) && (!lastEdit || c.at > lastEdit)) ?? null
-  const block = autoBlock({ stamp: stampOf(), cls: req.class, title: m.title, files, check: check && { cmd: redact(checkLine(check.cmd)), exit: check.exit }, added })
-  const p = `${root}/${FILES.session}`
+  const facts = { stamp: stampOf(), cls: req.class, title: m.title, files, check: check && { cmd: redact(checkLine(check.cmd)), exit: check.exit }, added }
+  if (!layout.session) {
+    // No session.md (home layout): the facts go to this session's state file, never into the project (D2).
+    if (!state) return null
+    await saveState($, addRecord(state, factsRecord({ at: facts.stamp, topic, cls: facts.cls, title: facts.title, files, check: facts.check, added })))
+    await flush(sink, sink.record('memory', { action: 'record', files: files.length, checked: !!check, recorded: added.decisions.length + added.context.length }), (p2, b) => $.fs.write(p2, b))
+    return null
+  }
+  const block = autoBlock(facts)
+  const p = `${root}/${layout.session}`
   await $.fs.write(p, appendBlock(await readText($, p), block))
   await flush(sink, sink.record('memory', { action: 'autolog', files: files.length, checked: !!check, recorded: added.decisions.length + added.context.length }), (p2, b) => $.fs.write(p2, b))
   return null
@@ -401,10 +553,12 @@ export const register = (on) => {
     if ((await $.env.get('CW_MEMORY')) !== '0') {
       const root = await $.session.root().catch(() => null)
       if (root) {
-        req.mem.contextAt = await readText($, `${root}/${FILES.context}`)
-        req.mem.heads = { decisions: headingsOf(await readText($, `${root}/${FILES.decisions}`)), context: headingsOf(req.mem.contextAt) }
+        const layout = await layoutFor($, root)
+        const notes = await notesFor($, root, layout)
+        req.mem.contextAt = notes.context.map((f) => ({ rel: f.rel, text: f.text }))
+        req.mem.heads = { decisions: headsOf(notes.decisions), context: headsOf(notes.context) }
         // Snapshots, so changes made through Bash count too (Claude often appends to .memory/ with `cat >>`).
-        req.mem.sessionAt = await readText($, `${root}/${FILES.session}`)
+        req.mem.sessionAt = layout.session ? await readText($, `${root}/${layout.session}`) : null
         req.mem.gitAt = await gitStatus($, root)
       }
     }
@@ -434,14 +588,23 @@ export const register = (on) => {
     } catch { tokens = ctx.tokens }
     let hooksCfg = null
     if (tokens > 0) { try { hooksCfg = await $.settings.read({ key: 'hooks' }) } catch { hooksCfg = null } }
+    // Once per conversation (0.20.0); the home layout names the current topic's resume block.
+    let layout = null, topic = null
+    if (tokens > 0 && !ctx.noted) {
+      const root = await $.session.root().catch(() => null)
+      layout = root ? await layoutFor($, root) : null
+      topic = layout?.topics ? (await stateFor($, root))?.topic ?? null : null
+    }
     const p = decidePressure({
       tokens,
       threshold: thresholdFrom(await $.env.get('CW_CONTEXT_PRESSURE_TOKENS'), await $.env.get('CONTEXT_PRESSURE_TOKENS')),
       disabled: (await $.env.get('CW_CONTEXT_PRESSURE')) === '0',
       external: hasExternalPressureHook(hooksCfg),
+      noted: ctx.noted, layout, topic,
     })
     if (p) {
       add.push(p.note)
+      ctx.noted = true
       ctx.pending = p.tokens
       await flush(sink, sink.record('pressure', { tokens: p.tokens }), (q, b) => $.fs.write(q, b))
     }
@@ -608,6 +771,7 @@ export const register = (on) => {
     $.ui.status(statusText())
     if (e.pluginName === 'workspace-core' && /(^|:)explain$/.test(e.skill ?? '')) { try { return await explainPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'explain'), (p, b) => $.fs.write(p, b)); return r } }
     if (e.pluginName === 'workspace-core' && /(^|:)ci$/.test(e.skill ?? '')) { try { return await ciPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'ci'), (p, b) => $.fs.write(p, b)); return r } }
+    if (e.pluginName === 'workspace-core' && /(^|:)topic$/.test(e.skill ?? '')) { try { return await topicPrompt($, e, r) } catch (err) { await flush(sink, hookFailed('skill.prompt', err, 'topic'), (p, b) => $.fs.write(p, b)); return r } }
     return r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('skill.prompt', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
 
@@ -709,7 +873,7 @@ export const register = (on) => {
     const r = await next(e)
     await fault($, 'classic.SessionStart', 'after')
     if (await isOff($)) return r
-    if (!e.agent_id && ['clear', 'compact', 'startup'].includes(e?.source)) { ctx.tokens = 0; ctx.pending = null }
+    if (!e.agent_id && ['clear', 'compact', 'startup'].includes(e?.source)) { ctx.tokens = 0; ctx.pending = null; ctx.noted = false }
     // Skills loaded before a /clear or compaction are no longer known to be in context (footer: "loaded earlier").
     if (!e.agent_id && ['clear', 'compact'].includes(e?.source)) {
       tracker.contextReset()
@@ -732,10 +896,29 @@ export const register = (on) => {
     // md-memory: the rules (unless CLAUDE.md has them) plus session.md, on every main-conversation start (so /clear and /compact reload it).
     if (!e.agent_id && (await $.env.get('CW_MEMORY')) !== '0') {
       mem.injected = new Map()
-      const text = root ? sessionStartText(await readText($, `${root}/${FILES.session}`), { rules: !viaClaudeMd }) : null
+      if (req.mem) req.mem.notes = null
+      const layout = root ? await layoutFor($, root) : null
+      const text = root ? sessionStartText(layout.session ? await readText($, `${root}/${layout.session}`) : '', { rules: !viaClaudeMd, layout }) : null
       if (text) {
         add.push(text)
         await flush(sink, sink.record('memory', { action: 'session-start', source: e?.source ?? null, len: text.length }), (p, b) => $.fs.write(p, b))
+      }
+      // Home layout: /clear switches topics (a new conversation starts with none); after /compact the current topic's
+      // resume block and this conversation's records since it come back (the summary may have dropped them).
+      if (root && layout.topics) {
+        const st0 = await stateFor($, root)
+        if (st0 && e?.source === 'clear' && st0.topic) await saveState($, { ...st0, topic: null })
+        if (st0?.topic && e?.source === 'compact') {
+          const t = st0.topic
+          const rel = `${layout.topics}/${t}/${layout.resume}`
+          const block = resumeBlock(await readText($, `${root}/${rel}`))
+          const recs = recordsSince([st0], t, block?.asOf ?? null, 8)
+          const parts = [`[md-memory] Current topic: ${t}. Its resume block (${rel}), as it is on disk now:`, block ? block.text : '(no "## Resume here" block yet)']
+          if (recs.length) parts.push(`Changes recorded in this conversation${block?.asOf ? ` since ${block.asOf}` : ''} (newest first):\n${recs.map(recordLine).join('\n')}`)
+          const restore = parts.join('\n\n')
+          add.push(restore)
+          await flush(sink, sink.record('memory', { action: 'topic-restore', len: restore.length, records: recs.length }), (p, b) => $.fs.write(p, b))
+        }
       }
     }
     if (e?.source === 'compact' && !e.agent_id && req.contracts && req.class) {
@@ -776,11 +959,9 @@ export const register = (on) => {
     if (MEMORY_TOOLS.has(e?.tool_name) && (await $.env.get('CW_MEMORY')) !== '0') {
       const root = await $.session.root().catch(() => null)
       const rel = relPath(root, e.tool_input?.file_path ?? e.tool_input?.notebook_path)
-      if (rel) {
-        const all = [
-          ...parseSections(await readText($, `${root}/${FILES.context}`), 'context.md'),
-          ...parseSections(await readText($, `${root}/${FILES.decisions}`), 'decisions.md'),
-        ]
+      const layout = rel ? await layoutFor($, root) : null
+      if (rel && !memoryKind(layout, rel)) {
+        const all = sectionsOf(await notesFor($, root, layout), layout)
         const seen = seenBy(e.agent_id)
         const hits = matchSections(all, rel, seen)
         if (hits.length) {
@@ -802,9 +983,18 @@ export const register = (on) => {
     const root = await $.session.root().catch(() => null)
     if (!root) return r
     const git = async (argv) => { try { const x = await $.process.run(['git', ...argv], { cwd: root }); return x.exitCode === 0 ? x.stdout.trim() : '' } catch { return '' } }
+    const layout = await layoutFor($, root)
+    if (!layout.session) {
+      // No session.md (home layout): the snapshot is a record in this session's state file.
+      const st0 = await stateFor($, root)
+      if (!st0) return r
+      await saveState($, addRecord(st0, compactRecord({ at: stampOf(), topic: st0.topic, lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })))
+      await flush(sink, sink.record('memory', { action: 'snapshot', to: 'state' }), (p, b) => $.fs.write(p, b))
+      return r
+    }
     const block = snapshotBlock({ stamp: stampOf(), trigger: e.trigger, lastCommit: await git(['log', '-1', '--format=%h %s']), porcelain: await git(['status', '--porcelain']) })
     const [max, chars] = await sessionCaps($)
-    await $.fs.write(`${root}/${FILES.session}`, trimSession(appendBlock(await readText($, `${root}/${FILES.session}`), block), max, chars))
+    await $.fs.write(`${root}/${layout.session}`, trimSession(appendBlock(await readText($, `${root}/${layout.session}`), block), max, chars))
     await flush(sink, sink.record('memory', { action: 'snapshot' }), (p, b) => $.fs.write(p, b))
     return r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.PreCompact', next.error), (p, b) => $.fs.write(p, b)); return next(e) })
@@ -822,18 +1012,21 @@ export const register = (on) => {
     if (failed) return { ...r, block: failed }
     if ((await $.env.get('CW_MEMORY')) === '0') { const ask = await ponytailClose($, e).catch(async (err) => { await flush(sink, hookFailed('classic.Stop', err, 'ponytail-close'), (p, b) => $.fs.write(p, b)); return null }); return ask ? { ...r, block: ask } : r }
     if (!root) return r
-    const p = `${root}/${FILES.session}`
+    const layout = await layoutFor($, root)
     let nudge = null
     try { nudge = await memoryEnd($, e, root) } catch (err) { nudge = null; await flush(sink, hookFailed('classic.Stop', err, 'memory-end'), (p, b) => $.fs.write(p, b)) }
     if (nudge) return { ...r, block: nudge }
     let ask = null
     try { ask = await ponytailClose($, e) } catch (err) { ask = null; await flush(sink, hookFailed('classic.Stop', err, 'ponytail-close'), (p, b) => $.fs.write(p, b)) }
-    const text = await readText($, p)
-    const [max, chars] = await sessionCaps($)
-    const out = trimSession(text, max, chars)
-    if (text && out !== text) {
-      await $.fs.write(p, out)
-      await flush(sink, sink.record('memory', { action: 'trim' }), (p2, b) => $.fs.write(p2, b))
+    if (layout.session) {
+      const p = `${root}/${layout.session}`
+      const text = await readText($, p)
+      const [max, chars] = await sessionCaps($)
+      const out = trimSession(text, max, chars)
+      if (text && out !== text) {
+        await $.fs.write(p, out)
+        await flush(sink, sink.record('memory', { action: 'trim' }), (p2, b) => $.fs.write(p2, b))
+      }
     }
     return ask ? { ...r, block: ask } : r
   }).catch(async ($, e, next) => { await flush(sink, hookFailed('classic.Stop', next.error), (p, b) => $.fs.write(p, b)); return next(e) })

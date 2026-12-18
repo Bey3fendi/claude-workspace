@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { HOME } from '../../plugins/workspace-core/lib/layout.mjs'
 import assert from 'node:assert/strict'
 import { contextTokens, thresholdFrom, hasExternalPressureHook, pressureNote, decidePressure, DEFAULT_THRESHOLD } from '../../plugins/workspace-core/lib/pressure.mjs'
 import { createTracker, replay } from '../../plugins/workspace-core/lib/usage.mjs'
@@ -31,12 +32,23 @@ test('decide: only over the threshold, never when disabled or duplicated', () =>
   assert.match(decidePressure({ tokens: 2000, threshold: 1000 }).note, /about 2K/)
 })
 
-test('note carries the spec: stopping point, CLEAR default, handoff into session.md', () => {
+test('note carries the spec: stopping point, compact-or-clear rule, handoff into session.md', () => {
   const n = pressureNote(310000)
-  for (const re of [/natural stopping point/, /never mid-task/, /\*\*CLEAR\*\* or \*\*COMPACT\*\*/, /Default to CLEAR/, /zero memory of this chat/, /\.memory\/session\.md/, /decisions\.md/, /paths:/, /nothing needs to be pasted back/, /file paths/])
+  for (const re of [/natural stopping point/, /never mid-task/, /\*\*CLEAR\*\* or \*\*COMPACT\*\*/, /COMPACT when the next work continues this same task/, /CLEAR when the next work is a different task/, /once per conversation/, /zero memory of this chat/, /\.memory\/session\.md/, /decisions\.md/, /paths:/, /nothing needs to be pasted back/, /file paths/])
     assert.match(n, re)
   assert.doesNotMatch(n, /claude-mem/)
-  assert.ok(n.length < 1300, `note is ${n.length} chars`)
+  assert.ok(n.length < 1500, `note is ${n.length} chars`)
+})
+
+test('home layout (0.20.0): the handoff goes into the topic\'s resume block, never session.md; once only', () => {
+  const n = pressureNote(310000, { layout: HOME, topic: 'kingpin-mcp' })
+  for (const re of [/topics\/kingpin-mcp\/STATUS\.md/, /Resume here/, /Open question/, /\/topic kingpin-mcp/, /CLEAR when the next work is a different task/])
+    assert.match(n, re)
+  assert.doesNotMatch(n, /session\.md/)
+  assert.match(pressureNote(310000, { layout: HOME }), /topics\/<topic>\/STATUS\.md/)
+  assert.ok(n.length < 1500, `note is ${n.length} chars`)
+  assert.equal(decidePressure({ tokens: 400000, noted: true }), null)
+  assert.ok(decidePressure({ tokens: 400000, noted: false }))
 })
 
 test('footer shows the attached advice; replay reproduces it from events', () => {

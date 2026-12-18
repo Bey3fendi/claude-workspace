@@ -24,21 +24,36 @@ export function hasExternalPressureHook(hooks) {
   return groups.some((g) => (g?.hooks ?? []).some((h) => /context-pressure/i.test(String(h?.command ?? ''))))
 }
 
-export function pressureNote(tokens) {
+/**
+ * The note (0.20.0: once per conversation; COMPACT to go on with the same work, CLEAR to switch). `layout` is
+ * lib/layout.mjs's object: the home layout's handoff goes into the current topic's resume block, not session.md.
+ */
+export function pressureNote(tokens, { layout = null, topic = null, resumeFile = null } = {}) {
   const k = Math.round(tokens / 1000)
-  return `[workspace: context pressure] This conversation is at about ${k}K tokens of context. Only at a natural stopping point ` +
-    '(a verified unit of work has just finished; never mid-task, and not just because of this note) do this: ' +
-    '(1) Append a handoff block to the BOTTOM of .memory/session.md (format is in its header), written so a Claude with ' +
-    'zero memory of this chat can pick it up cold: goal; done (verified); key decisions; ruled out; next step; file paths. ' +
-    'Put any new decision with its reason in .memory/decisions.md and any durable module fact in .memory/context.md, ' +
-    'each section with a <!-- paths: ... --> line. (2) End your reply with **CLEAR** or **COMPACT** plus a one-line reason. ' +
-    'Default to CLEAR (session.md is re-loaded automatically after /clear and /compact) unless something cannot be written down ' +
-    '(a live reasoning chain, unsaved pasted material); then COMPACT. (3) Tell the user to run the command; nothing needs to be ' +
-    'pasted back. If you are mid-task, ignore this note for now.'
+  const head = `[workspace: context pressure] This conversation is at about ${k}K tokens of context. Only at a natural stopping point ` +
+    '(a verified unit of work has just finished; never mid-task, and not just because of this note) do this: '
+  const tail = 'Use COMPACT when the next work continues this same task (the conversation is summarised and goes on); use CLEAR when the ' +
+    'next work is a different task, or when everything needed is written down. (3) Tell the user to run the command. ' +
+    'This note comes once per conversation. If you are mid-task, keep it in mind and do this at the next stopping point.'
+  if (!layout || layout.layout === 'project') {
+    return head +
+      '(1) Append a handoff block to the BOTTOM of .memory/session.md (format is in its header), written so a Claude with ' +
+      'zero memory of this chat can pick it up cold: goal; done (verified); key decisions; ruled out; next step; file paths. ' +
+      'Put any new decision with its reason in .memory/decisions.md and any durable module fact in .memory/context.md, ' +
+      'each section with a <!-- paths: ... --> line. session.md is re-loaded automatically after /clear and /compact, so nothing needs to be pasted back. ' +
+      '(2) End your reply with **CLEAR** or **COMPACT** plus a one-line reason. ' + tail
+  }
+  const where = resumeFile ?? (topic ? `${layout.topics}/${topic}/${layout.resume}` : `the ${layout.resume} of the topic this work belongs to (${layout.topics}/<topic>/${layout.resume})`)
+  return head +
+    `(1) Replace the "## Resume here (as of YYYY-MM-DD)" block at the top of ${where}, written so a Claude with zero memory of this ` +
+    'chat can pick it up cold: Goal; Open question (word for word, with the options shown); Files (full paths); Verified; Not verified; ' +
+    `Next; last line "/topic ${topic ?? '<topic>'}". Put any new decision with its reason in that topic's decisions.md, and do anything ` +
+    'your CLAUDE.md asks for at a handoff. (2) End your reply with **CLEAR** or **COMPACT** plus a one-line reason; after CLEAR, ' +
+    `give the user the line to type in the new conversation: /topic ${topic ?? '<topic>'}. ` + tail
 }
 
-/** Decide for one human prompt. */
-export function decidePressure({ tokens, threshold = DEFAULT_THRESHOLD, disabled = false, external = false }) {
-  if (disabled || external || !(tokens > threshold)) return null
-  return { tokens, note: pressureNote(tokens) }
+/** Decide for one human prompt. `noted`: the note was already given in this conversation (0.20.0: once only). */
+export function decidePressure({ tokens, threshold = DEFAULT_THRESHOLD, disabled = false, external = false, noted = false, layout = null, topic = null }) {
+  if (disabled || external || noted || !(tokens > threshold)) return null
+  return { tokens, note: pressureNote(tokens, { layout, topic }) }
 }
