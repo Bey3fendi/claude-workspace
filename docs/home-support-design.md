@@ -1,6 +1,6 @@
 # v0.20.0: home support (design)
 
-Status: draft, 2026-12-18. Branch `home-support`.
+Status: built, 2026-12-18 (branch `home-support`). §12 records where the build differs from the draft.
 Source of the scope: the DefensX home design (`~/DefensX/topics/defensx-home/specs/2026-12-18-defensx-home-design.md`, §4.4 and §4.5).
 The plugin stays generic. Nothing in it names DefensX.
 
@@ -234,7 +234,11 @@ These changes apply to both layouts, because the repeat was a bug (the home spec
    - `/clear` and `/continue` of another topic;
    - `LOG.md` unchanged by the plugin.
 
-## 12. Open points
+## 12. Open points, settled while building
 
-- `/continue` versus a built-in command of the same name (§7).
-- The exact syntax of permission-rule globs for `topics/**/STATUS.md` (§10).
+- **`/continue` is a built-in.** `claude -p "/continue"` on 2.1.352 answered "isn't available in this environment", exactly as `/resume` does, while an unknown name reaches the model. The command is **`/topic <t>`**: every `/continue` in §1–§11 reads `/topic`, including the closing line of a resume block and the skill folder (`skills/topic/`).
+- **Permission globs.** `Edit(topics/**/STATUS.md)` and `Edit(topics/**/decisions.md)` in `settings.local.json` allowed `topics/a/STATUS.md` and `topics/a/deep/decisions.md`, and refused `topics/a/other.md` (live, 2.1.352). Install writes one rule per layout glob, with each `*` segment widened to `**`.
+- **State-file retention.** The module-hook API has no delete. Files older than 30 days are therefore skipped when read (at most the 200 newest), not deleted. The same holds for the event log.
+- **`pressureNoted`** is kept in memory, not in the state file. After a process restart (`claude --resume`) the note can come once more.
+- **Adopting a marketplace.** The home already declares `cw-workspace` at `v0.19.2`, with no manifest. Install now treats a declaration it did not record as the previous source and re-points it when `--marketplace` differs.
+- **One marketplace per user.** Re-pointing `cw-workspace` to `v0.20.0` reinstalls the workspace plugins of every other project that uses the name from `v0.20.0`, AgentBridge included. This conflicts with "AgentBridge stays on 0.19.2" (home spec Q21) and needs a decision before the home install (§11 step 4).

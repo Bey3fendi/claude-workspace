@@ -8,6 +8,8 @@ It also writes a **default CLAUDE.md** for the project: one managed file, `.clau
 
 Session-to-session memory is **md-memory**, built into workspace-core: plain Markdown files in `.memory/`, with no database, worker process or background model calls. It replaces claude-mem (0.8.0). Since 0.13.0 it fills itself: a change that leaves no log entry gets a facts-only one, a designed change is asked to record its decisions, and the notes for a file reach Claude before it changes that file.
 
+Since 0.20.0 a folder that holds several lines of work can use the **home layout** (`install --layout home`): no `session.md`, memory per topic, a "Resume here" block per topic and **`/topic <t>`** to pick one up.
+
 On request, **`/explain`** writes a short explanation of a change, built from facts the workspace records itself and checked mechanically (0.12.0). Every subagent, including Superpowers' final reviewer, runs on at most **Opus 5.5 at high effort** (0.11.0).
 
 It also includes an optional, disabled-by-default model router.
@@ -29,7 +31,7 @@ It also includes an optional, disabled-by-default model router.
   - Live (Haiku, $0.03 for three runs): told to only edit, Haiku capped the coupon but left an older bug; the stop check failed, Claude fixed the real bug and the tests passed (3/3). When Claude ran `npm test` itself, no stop check ran. An edit with a syntax error got the `node --check` failure next to it and was reverted.
 - **Auto mode trust** (0.19.0, opt-in): auto mode blocks a push to a repo it does not know. It reads its trusted repos only from your own `~/.claude/settings.json` (`autoMode.environment`), never from project files. `doctor` says when this repo's `origin` is not named there; `install --trust-remote` adds `"Source control: github.com/owner/repo (this project's repo)"` (after `"$defaults"` when it starts the list, so the built-in rules stay). `uninstall` or `--no-trust-remote` removes only that line.
 - **Compaction restore:** after a compaction, the request's contract is re-attached (noting what is already done).
-- **Context pressure:** past 300K tokens of context, Claude is asked to recommend **CLEAR** or **COMPACT** at the next natural stopping point, and to append a cold-start handoff to `.memory/session.md` first. Nothing has to be pasted back: the next session loads it.
+- **Context pressure:** past 300K tokens of context, Claude is asked to recommend **CLEAR** or **COMPACT** at the next natural stopping point, and to append a cold-start handoff to `.memory/session.md` first (in the home layout: the topic's resume block). Nothing has to be pasted back: the next session loads it. Since 0.20.0 the note comes **once per conversation** (again after `/clear` or `/compact`), and the advice is COMPACT to go on with the same task, CLEAR to switch.
 - **md-memory:**
   - `.memory/session.md` is a rolling log, loaded at every session start (startup, resume, `/clear`, compaction) and trimmed to its newest 150 lines.
   - `context.md` and `decisions.md` hold `## ` sections tagged `<!-- paths: src/cart/** -->`. A section reaches Claude before it changes a matching file: with the read, or in place of its first edit there (that edit is not applied; the retry is). Once per session and per subagent.
@@ -38,6 +40,12 @@ It also includes an optional, disabled-by-default model router.
   - Stale notes (0.19.1): when a request changes files that a `context.md` section's paths cover, and the section was left as it was, Claude is asked once before it finishes to fix any fact that is now wrong and to add the request's decisions to `decisions.md`. Automatic, for every kind of request; nothing is asked when no section covers the changed files. `CW_MEMORY_STALE=0` turns it off. (AgentBridge: notes kept saying "the receiver gets 400 today" after the fix shipped. Live, Haiku: a "10% loyalty discount" note was rewritten after the bug fix that removed it.)
   - Before an automatic compaction, a git snapshot (last commit and at most 10 changed files) is appended to the log. When the log is over its cap, snapshot blocks are dropped before work blocks.
   - The files are yours to read, edit and commit.
+- **Home layout** (0.20.0, `install --layout home`): for a folder that holds several lines of work (topics) and the repos they touch, such as `~/work` with `topics/` and `projects/`.
+  - **No `session.md`.** Each topic is a folder `topics/<t>/`. Its `STATUS.md` starts with a `## Resume here (as of YYYY-MM-DD)` block: Goal, Open question (word for word, with the options), Files (full paths), Verified, Not verified, Next, and a last line `/topic <t>`. Claude replaces it at each handoff. When a request changed a block, the Stop hook checks the date, the fields, the closing line and that every file exists, and sends Claude back once with what is missing.
+  - **`/topic <t>`** (you type it; `/continue` is a Claude Code built-in): the hook loads the block, the titles in the topic's `decisions.md` and the changes recorded since the block's date, from every session; the topic becomes the conversation's current topic. A part of a name is enough; with none, it lists the topics. After `/compact` the current topic's block comes back by itself; `/clear` starts with no topic.
+  - **Memory per topic:** `topics/<t>/decisions.md` and `context.md`, same `## ` sections as `.memory/`. A section without a `paths:` line covers the topic's own folder; one tagged `projects/kingpin/**` loads when a kingpin file is touched.
+  - **The workspace writes nothing into the folder.** The facts of each request that changed files (title, files, last check, sections added) go to a per-session state file next to the event log (`~/.local/state/claude-workspace/state/`, `CW_STATE_DIR`), where `/topic` and the compaction restore read them. Your own `LOG.md`/`NOW.md` conventions stay yours.
+  - The layout lives in `.claude/workspace.json` under `memory`; any key can be changed (`topics`, `resume`, `context`, `decisions`). `--layout project` goes back to `.memory/`. Without the key nothing changes: every text the model sees in the project layout is the same as in 0.19.2.
 - **CI (`/ci`)** (0.18.0): you type it after a push, or before one. It checks the latest CI run of the current branch (or `/ci <run id>`, `/ci <PR number>`) with `gh`, reads the failed log, reproduces the failing step locally with the command from `.github/workflows/`, and fixes it. Nothing runs unless you type it.
   - It is a debugging request: the debug contract (`superpowers:systematic-debugging`), Ponytail's rule when it is active, and the root-cause gate before the first source edit. A slash command skips the keyword classifier, so workspace-core starts the request when the skill loads.
   - Fix the code, not the test or the workflow, unless that is what is wrong; never skip a test or add `continue-on-error`. A CI-environment problem (secret, runner, flaky test) is reported, not "fixed". When this machine lacks what the workflow installs, it says so and installs nothing.
@@ -128,10 +136,10 @@ A user-level hook command containing `context-pressure` (e.g. `~/.claude/hooks/c
 ## Use
 ```bash
 # straight from GitHub (pinned release; no checkout needed)
-npx -y github:Bey3fendi/claude-workspace#v0.19.2 install --yes --marketplace Bey3fendi/claude-workspace#v0.19.2
+npx -y github:Bey3fendi/claude-workspace#v0.20.0 install --yes --marketplace Bey3fendi/claude-workspace#v0.20.0
 
 # a project already on an older version: move it to this one
-npx -y github:Bey3fendi/claude-workspace#v0.19.2 repair --marketplace Bey3fendi/claude-workspace#v0.19.2
+npx -y github:Bey3fendi/claude-workspace#v0.20.0 repair --marketplace Bey3fendi/claude-workspace#v0.20.0
 
 # or from a checkout of this repo
 node /path/to/claude-workspace/cli/bin/claude-workspace.mjs install --yes      # in your project
@@ -145,7 +153,7 @@ For a team, install with `--marketplace Bey3fendi/claude-workspace#<tag>` (or yo
 | `install` | Idempotent. A second run makes zero changes. Refuses if files it would touch have uncommitted changes (override with `--allow-dirty`), or if a same-named plugin would load twice |
 | `doctor` | Verifies pins, duplicates, deny rules, the memory files, the CLAUDE.md import and the allow rules for `.memory/` and `.explain/`, and warns if a leftover claude-mem is installed. Never writes. Exits 1 on any failure |
 | `repair` | Re-applies everything `install` does: refreshes the marketplace, updates workspace-core, reinstalls drifted pins, restores missing memory files, removes what older versions added (deny rules, the Caveman plugin and an untouched `.caveman.json`), and records the previous versions. `--marketplace <owner>/<repo>#<tag>` re-points to another release (update or rollback) |
-| `uninstall` | Removes what the workspace added. A touched file nobody edited since install is restored **byte-for-byte**. An edited file loses only the workspace's own keys. Other projects on the machine are never affected: the marketplace stays registered while another project uses it |
+| `uninstall` | Removes what the workspace added. A touched file nobody edited since install is restored **byte-for-byte**. An edited file loses only the workspace's own keys. Plugins and a marketplace the project had before the first install (0.20.0 records them) stay. Other projects on the machine keep their plugins: the marketplace stays registered while another project uses it |
 | `usage` | Prints the engine-verified Workspace Usage evidence for the latest session in this project (`--session <id>` for another). Reads local files only |
 | `canary` | Read-only (network): compares every pin with upstream's latest release |
 | `remove-claude-mem` | For projects set up before 0.8.0. Asks first (`--yes` to skip), then runs claude-mem's own uninstaller. That removes claude-mem at **user level** (every project). Its data in `~/.claude-mem` is kept |
