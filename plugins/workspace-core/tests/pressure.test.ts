@@ -2,7 +2,7 @@
 // 0.20.1: a new conversation is a new session id (/clear), a compaction its summary row (tests/kit.ts); each starts a
 // new count at the next prompt. The first prompt of a process is itself a boundary, so the tests open with one.
 import { expect, test } from 'claude-code/testing'
-import { base, summary } from './kit'
+import { base, kept, summary } from './kit'
 
 let tokens = 0
 let seen: string[] = []
@@ -84,4 +84,16 @@ test('the note comes once per conversation (0.20.0); /clear or /compact starts a
   await ask($, 'After /clear'); expect(noted()).toBe(false)
   await step($, 9000)
   await ask($, 'After /clear, big again'); expect(noted()).toBe(true)
+})
+
+test('a compaction that keeps many recent messages starts a new count too', async ($, on) => {
+  const c = engine(on)
+  await ask($, 'What does this repo do?')
+  await step($, 5000)
+  await ask($, 'Next?'); expect(noted()).toBe(true)
+  summary(c, 'sum-1')
+  kept(c, 130)
+  await ask($, 'After compaction, nothing measured yet'); expect(noted()).toBe(false)
+  await step($, 7000)
+  await ask($, 'After compaction, still big'); expect(noted()).toBe(true)
 })

@@ -2,7 +2,7 @@
 // 0.20.1: a compaction is seen in the conversation (its summary row, tests/kit.ts summary()); in the middle of a turn
 // the next main-loop tool call carries the restored contract on its result.
 import { expect, test } from 'claude-code/testing'
-import { base, summary } from './kit'
+import { base, kept, summary } from './kit'
 
 let seen: string[] = []
 function engine(on: any) {
@@ -28,6 +28,16 @@ test('after compaction the active request contract is re-attached', async ($, on
   expect(restored(ctx).length).toBe(1)
   expect(restored(ctx)[0]).toContain('[workspace contract: debug, restored after compaction]')
   expect(restored(await read($))).toEqual([]) // once per compaction
+})
+
+test('a compaction in a turn that keeps many recent messages is seen at the next tool call, once', async ($, on) => {
+  const c = engine(on)
+  await $.session.start({ cwd: '/proj', surface: null, isInteractive: false } as any)
+  await ask($, "The test 'quantity discount starts at 10 items' fails. Fix it.")
+  summary(c, 'sum-1')
+  kept(c, 130)
+  expect(restored(await read($)).length).toBe(1)
+  expect(restored(await read($))).toEqual([])
 })
 
 test('no restore on a normal start, or for a trivial request', async ($, on) => {

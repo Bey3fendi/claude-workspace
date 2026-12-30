@@ -528,15 +528,17 @@ async function memoryEnd($, e, root) {
 // Conversation boundaries (§5.2), checked at each human prompt, each main-loop tool call and each command: a new
 // session id is a new conversation (`startup` the first time in this process, then `clear`); a summary row not seen
 // before is a compaction. A summary present at a process's first check (`claude --resume` of a compacted session)
-// is noted, not acted on. `last`: how many of the newest rows to read (10 at a tool call, 40 at a prompt).
+// is noted, not acted on. The summary is not among the newest rows: a compaction keeps recent messages after it (126
+// were seen), so the search goes BOUNDARY_ROWS back. `last`: how many of the newest rows to give back in `rows`.
+const BOUNDARY_ROWS = 400
 async function boundaries($, last) {
   let sid = null
   try { sid = await $.session.id() } catch { sid = null }
   const out = { start: null, compacted: false, manual: false, rows: [] }
   if (sid !== conv.sid) { out.start = conv.sid === undefined ? 'startup' : 'clear'; conv.sid = sid }
   let rows = []
-  try { const m = await $.session.messages({ last }); rows = Array.isArray(m) ? m : [] } catch { rows = [] }
-  out.rows = rows
+  try { const m = await $.session.messages({ last: BOUNDARY_ROWS }); rows = Array.isArray(m) ? m : [] } catch { rows = [] }
+  out.rows = rows.slice(-last)
   for (const [i, s] of rows.entries()) {
     if (s?.role !== 'user' || !SUMMARY_RE.test(String(s.text ?? ''))) continue
     const id = s.uuid ?? String(s.text).slice(0, 300)

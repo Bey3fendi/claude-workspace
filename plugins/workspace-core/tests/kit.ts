@@ -19,3 +19,8 @@ export function summary(c: { rows: any[] }, uuid: string, manual = false) {
   c.rows.push({ role: 'user', text: `${SUMMARY}\n\nSummary: earlier work.`, toolUses: [], uuid })
   if (manual) c.rows.push({ role: 'user', text: '<command-name>/compact</command-name>', toolUses: [], uuid: `${uuid}-cmd` })
 }
+
+// The recent messages that a compaction keeps word for word: they stand after the summary row (126 were seen).
+export function kept(c: { rows: any[] }, count: number) {
+  for (let i = 0; i < count; i++) c.rows.push({ role: i % 2 ? 'user' : 'assistant', text: `kept ${i}`, toolUses: [], uuid: `kept-${c.rows.length}` })
+}
