@@ -14,6 +14,11 @@ export async function canary(ctx, rep) {
     if (r.status === 'update') rep.warn(line)
     else if (r.status === 'error' || r.status === 'unknown') rep.info(line)
     else rep.ok(line)
+    if (r.rules === null) rep.info('  rule lines: not read (clone or diff failed)')
+    else if (r.rules) {
+      rep.info(`  rule lines changed in its instruction text: ${r.rules.length} (read them against the other plugins and the project's rules)`)
+      for (const x of r.rules) rep.info(`    ${x.file}: ${x.line}`)
+    }
   }
   const updates = rows.filter((r) => r.status === 'update').length
   rep.info(updates ? `canary: ${updates} upstream update(s) available; review release notes, bump workspace.lock.json, re-run the live suites` : 'canary: all pins current')

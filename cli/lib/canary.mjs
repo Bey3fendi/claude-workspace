@@ -1,6 +1,11 @@
 // Upstream canary (Phase 6): read-only comparison of the pins in workspace.lock.json with what upstream
-// offers now. Network reads only (`git ls-remote`); never installs or changes anything.
+// offers now. Network reads only (`git ls-remote`; at an update a blob-less clone into a temp dir, then removed);
+// never installs or changes anything.
 // Pure parsing/judging below; `checkUpstream` does the I/O through an injectable runner.
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 const SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
 
@@ -58,12 +63,43 @@ export function judgePlugin(p, remote) {
   return { ...base, status: 'current', note: `up to date${shaNote}` }
 }
 
-/** I/O: runner(cmd, args) → { code, stdout }. Returns rows for every upstream in the lock. */
-export function checkUpstream(lock, { runner } = {}) {
+// The instruction text of a plugin: what it tells Claude. A rule line in it is one that says what Claude must do.
+// shortcut: text a hook builds in its own code is not read (ponytail's fallback when its SKILL.md is missing); add
+// the file here when a pinned plugin injects text that way.
+const RULE_FILES = ['skills/*/SKILL.md', 'commands/*.md', 'agents/*.md', 'hooks/*.md']
+const RULE_WORDS = /\b(MUST|NEVER|ALWAYS|REQUIRED)\b|\b(do not|don't|end with|end your reply|at most|only when)\b/i
+
+/** The added and removed lines of a `git diff` that carry a rule word, each with its file. */
+export function ruleLines(diff) {
+  const out = []
+  let file = null
+  for (const l of String(diff ?? '').split('\n')) {
+    const d = l.match(/^diff --git a\/(.+?) b\//)
+    if (d) { file = d[1]; continue }
+    if (l.startsWith('+++') || l.startsWith('---')) continue
+    if ((l[0] === '+' || l[0] === '-') && RULE_WORDS.test(l)) out.push({ file, line: l.slice(0, 200) })
+  }
+  return out
+}
+
+// The rule lines between the pin and the latest tag; null when the clone or the diff fails.
+function changedRules(p, latestSha, runner, dir) {
+  try {
+    if (runner('git', ['clone', '-q', '--filter=blob:none', '--no-checkout', '--', p.source.url, dir]).code !== 0) return null
+    const d = runner('git', ['-C', dir, 'diff', '--unified=0', p.source.sha, latestSha, '--', ...RULE_FILES])
+    return d.code === 0 ? ruleLines(d.stdout) : null
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+}
+
+/** I/O: runner(cmd, args) → { code, stdout }. Returns rows for every upstream in the lock; an update also has `rules`. */
+export function checkUpstream(lock, { runner, tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'cw-canary-')) } = {}) {
   const rows = []
   for (const p of lock.plugins.filter((p) => p.source?.url)) {
     const r = runner('git', ['ls-remote', '--', p.source.url])
-    rows.push({ ...judgePlugin(p, r.code === 0 ? parseLsRemote(r.stdout) : null), enabled: p.enabled !== false })
+    const remote = r.code === 0 ? parseLsRemote(r.stdout) : null
+    const row = { ...judgePlugin(p, remote), enabled: p.enabled !== false }
+    if (row.status === 'update') row.rules = changedRules(p, remote.tags.find((t) => t.name === row.latest).sha, runner, tempDir())
+    rows.push(row)
   }
   return rows
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseSemver, cmpSemver, parseLsRemote, latestTag, judgePlugin, checkUpstream } from '../../cli/lib/canary.mjs'
+import { parseSemver, cmpSemver, parseLsRemote, latestTag, judgePlugin, checkUpstream, ruleLines } from '../../cli/lib/canary.mjs'
 
 const LS = [
   'aaaa000000000000000000000000000000000000\tHEAD',
@@ -47,4 +47,42 @@ test('checkUpstream: only url-pinned plugins; runner failures become error rows;
   assert.deepEqual(rows.map((r) => [r.name, r.status]), [["superpowers", "update"], ["r", "error"]])
   assert.equal(rows[1].enabled, false)
   assert.ok(calls.every((c) => !/install|add|update/.test(c)), 'read-only commands only')
+})
+
+// 0.21.1: at an update, the rule lines that changed in the plugin's instruction text, so a clash is seen before a bump.
+const DIFF = [
+  'diff --git a/skills/tdd/SKILL.md b/skills/tdd/SKILL.md',
+  '--- a/skills/tdd/SKILL.md',
+  '+++ b/skills/tdd/SKILL.md',
+  '@@ -3 +3,2 @@',
+  '-You MUST write a failing test first.',
+  '+Write a failing test first.',
+  '+Never skip the review.',
+  'diff --git a/skills/old/SKILL.md b/skills/old/SKILL.md',
+  '--- a/skills/old/SKILL.md',
+  '+++ /dev/null',
+  '@@ -1 +0,0 @@',
+  '-End your reply with the closing line.',
+].join('\n')
+
+test('ruleLines: added and removed lines with a rule word, each with its file; other lines left out', () => {
+  assert.deepEqual(ruleLines(DIFF), [
+    { file: 'skills/tdd/SKILL.md', line: '-You MUST write a failing test first.' },
+    { file: 'skills/tdd/SKILL.md', line: '+Never skip the review.' },
+    { file: 'skills/old/SKILL.md', line: '-End your reply with the closing line.' },
+  ])
+  assert.deepEqual(ruleLines(''), [])
+})
+
+test('checkUpstream: an update reads the rule lines between the pin and the latest tag; a current pin clones nothing', () => {
+  const lock = { plugins: [{ ...pin('7.0.1', '1'.repeat(40)) }, { ...pin('7.1.0', 'cccc000000000000000000000000000000000000'), name: 'cur', source: { url: 'c', sha: 'cccc000000000000000000000000000000000000' } }] }
+  const calls = []
+  const runner = (cmd, args) => { calls.push(args.join(' ')); return args[0] === 'ls-remote' ? { code: 0, stdout: LS } : args.includes('diff') ? { code: 0, stdout: DIFF } : { code: 0, stdout: '' } }
+  const rows = checkUpstream(lock, { runner, tempDir: () => '/nonexistent/cw-canary-test' })
+  assert.equal(rows[0].rules.length, 3)
+  assert.ok(calls.some((c) => c.includes(`diff --unified=0 ${'1'.repeat(40)} cccc000000000000000000000000000000000000`)), calls.join('\n'))
+  assert.equal(rows[1].rules, undefined)
+  assert.equal(calls.filter((c) => c.startsWith('clone')).length, 1)
+  const failed = checkUpstream({ plugins: [{ ...pin('7.0.1', '1'.repeat(40)) }] }, { runner: (c, a) => a[0] === 'ls-remote' ? { code: 0, stdout: LS } : { code: 128, stdout: '' }, tempDir: () => '/nonexistent/x' })
+  assert.equal(failed[0].rules, null)
 })

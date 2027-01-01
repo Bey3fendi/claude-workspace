@@ -175,7 +175,7 @@ For a team, install with `--marketplace Bey3fendi/claude-workspace#<tag>` (or yo
 ### Update and rollback
 - **Update:** get the new workspace version (`git pull` in the checkout, or the new `Bey3fendi/claude-workspace#<tag>`), then run its `repair` in each project. The previous versions are recorded in `.claude/workspace/manifest.json`.
 - **Rollback:** `claude-workspace rollback` prints the steps, e.g. `git -C <checkout> checkout <commit>` then `repair`, or `npx -y github:<owner>/<repo>#<old-tag> repair --marketplace <owner>/<repo>#<old-tag>`.
-- **Before bumping pins:** `claude-workspace canary` shows what changed upstream; re-run the live suites (`tests/live/`) after a bump.
+- **Before bumping pins:** `claude-workspace canary` shows what changed upstream and, for each update, the rule lines (MUST, NEVER, "end with"…) that changed in the plugin's skills, commands, agents and hook texts: read them against the other plugins and the project's rules. Re-run the live suites (`tests/live/`) after a bump.
 
 ### Devcontainer
 
