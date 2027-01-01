@@ -497,7 +497,8 @@ async function memoryEnd($, e, root) {
   }
   // Stale notes: once per request, not after the design nudge (that one already asked for the notes). CW_MEMORY_STALE=0 turns it off.
   if (!m.nudged && !m.staleAsked && m.contextAt !== null && (await $.env.get('CW_MEMORY_STALE')) !== '0') {
-    const stale = now.context.flatMap((f) => staleSections(m.contextAt.find((x) => x.rel === f.rel)?.text ?? '', f.text, files, f.label, defaultPathsFor(layout, f.rel)))
+    const described = files.filter((f) => !topicOf(layout, f)) // a topic folder holds the notes themselves, not what they describe
+    const stale = now.context.flatMap((f) => staleSections(m.contextAt.find((x) => x.rel === f.rel)?.text ?? '', f.text, described, f.label, defaultPathsFor(layout, f.rel)))
     if (stale.length) {
       m.staleAsked = true
       await flush(sink, sink.record('memory', { action: 'stale-ask', sections: stale.length }), (p, b) => $.fs.write(p, b))

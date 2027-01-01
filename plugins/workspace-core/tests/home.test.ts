@@ -229,6 +229,24 @@ test('the resume file is never held for notes; other topic files are, once', asy
   expect(((await write($, `${ROOT}/topics/kingpin-mcp/specs/design.md`, 'v3')) as any).deny).toBeUndefined()
 })
 
+// 0.21.0: a topic folder holds the notes and work records, not what they describe, so a change inside it asks about no section.
+test('stale notes: a change inside a topic folder asks nothing; a change outside it asks about the sections whose paths name it', async ($, on) => {
+  const CTX = '# Context\n\n## Token store\n- Tokens live in Redis.\n\n## Token code\n<!-- paths: topics/kingpin-mcp/**, projects/kingpin/** -->\n- The token class is app/token.rb.\n'
+  const files = home({ [`${ROOT}/topics/kingpin-mcp/context.md`]: CTX, [`${ROOT}/projects/kingpin/app/token.rb`]: 'code' })
+  engine(on, files)
+  await start($)
+  await ask($, 'Write down where we are')
+  await edit($, `${ROOT}/topics/kingpin-mcp/STATUS.md`, BLOCK('kingpin-mcp'))
+  await edit($, `${ROOT}/topics/kingpin-mcp/work/notes.md`, 'notes')
+  expect(await done($)).not.toContain('sections describe')
+  await ask($, 'Change the token code')
+  await edit($, `${ROOT}/projects/kingpin/app/token.rb`, 'code v2')
+  const r = await done($)
+  expect(r).toContain('sections describe')
+  expect(r).toContain('"Token code"')
+  expect(r).not.toContain('"Token store"')
+})
+
 test('a designed change with nothing recorded: the nudge names the current topic\'s decisions file', async ($, on) => {
   const files = home()
   engine(on, files)
