@@ -32,10 +32,10 @@ Labels: **[V]** means verified (source, docs or a live run). **[U]** means unver
 
 | Tool @ pin | Integration | Activation | Constraints |
 |---|---|---|---|
-| **Superpowers** 7.0.1 `2ce8aa1` | Our marketplace (`url` + `sha`) | SessionStart injection plus Skill tool (15 skills) | ~848 always-on tokens |
+| **Superpowers** 7.1.0 `522986d` | Our marketplace (`url` + `sha`) | SessionStart injection plus Skill tool (15 skills) | ~848 always-on tokens |
 | **Caveman** 4.0.1 `9b68f7e` | Plugin only; `.caveman.json` lite | Ambient. Its hook runs headless but injects only in interactive sessions [V] | 23 skills. 6 work-pattern skills are denied |
 | **claude-mem** 15.8.0 (drifts to 15.8.1 because its marketplace has auto-update on) | Pinned npx installer, user scope | 9 hooks, worker on 127.0.0.1:37700, MCP search | Telemetry ON by default (forced OFF §3a). 30 skills, 25 denied. **Replacement under evaluation (§4a)** |
-| **Ponytail** 5.3.3 `96608e0` | Our marketplace | SessionStart injection | 6 skills |
+| **Ponytail** 5.4.0 `4b36f09` | Our marketplace | SessionStart injection | 6 skills |
 | **Karpathy** 1.0.0 `2c60614` | Our marketplace | Model-invoked `karpathy-guidelines` | ~105 tokens |
 | **Router** (optional) 1.19.1 `df56298` | Our marketplace, not enabled | Mod (`turn.step`, `agent.spawn`) | User-level `router.json` |
 | **Avenox Beyin V3** 3.12.0 `36f8a75` (candidate) | Release zip plus SHA-256, `install_v3.py --vault`; optional global bridge for projects outside the vault | Its own 4 Claude hooks (SessionStart, UserPromptSubmit, PreCompact, SessionEnd) plus 3 skills (`beyin`, `beyin-doktor`, `beyin-guncelle`) | See the table below |

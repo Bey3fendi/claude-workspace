@@ -17,16 +17,16 @@
     },
     {
       "name": "superpowers",
-      "description": "obra/superpowers 7.0.1 - process skills (pinned)",
-      "upstreamVersion": "7.0.1",
-      "source": { "source": "url", "url": "https://github.com/obra/superpowers.git", "sha": "2ce8aa15d05bd57213e6f746f953aafb7ded7a8b" },
+      "description": "obra/superpowers 7.1.0 - process skills (pinned)",
+      "upstreamVersion": "7.1.0",
+      "source": { "source": "url", "url": "https://github.com/obra/superpowers.git", "sha": "522986dabe61efd8bee711a6ffe30df679cf6195" },
       "enabled": true
     },
     {
       "name": "ponytail",
-      "description": "DietrichGebert/ponytail 5.3.3 (pinned)",
-      "upstreamVersion": "5.3.3",
-      "source": { "source": "url", "url": "https://github.com/DietrichGebert/ponytail.git", "sha": "96608e078b2d5ea607c5c3b8b5a54d1c1fba6846" },
+      "description": "DietrichGebert/ponytail 5.4.0 (pinned)",
+      "upstreamVersion": "5.4.0",
+      "source": { "source": "url", "url": "https://github.com/DietrichGebert/ponytail.git", "sha": "4b36f09c2754e7663f93afe1ee8b79b684e59356" },
       "enabled": true
     },
     {
